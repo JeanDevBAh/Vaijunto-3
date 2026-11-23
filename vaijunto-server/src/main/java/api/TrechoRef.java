@@ -9,6 +9,7 @@ public class TrechoRef {
     public String origem;
     public String destino;
     public String data;
+    public String hora;
     public double preco;
     public int vagas;
     public String motoristaLogin;        // Identificador do motorista
@@ -22,6 +23,7 @@ public class TrechoRef {
         r.origem = t.getCidadeOrigem().getNome();
         r.destino = t.getCidadeDestino().getNome();
         r.data = t.getData();
+        r.hora = t.getHora();
         r.preco = t.getPreco();
         r.vagas = t.getLugaresDisponiveis();
         r.motoristaLogin = t.getMotorista(); // Usa o getMotorista() que já existe!
@@ -33,3 +35,4 @@ public class TrechoRef {
         r.chavePublicaMotorista = chavePublicaMotorista;
         return r;
     }
+}

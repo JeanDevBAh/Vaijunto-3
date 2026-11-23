@@ -49,6 +49,9 @@ public class ServidorApi {
         this.servidor.createContext(PREFIXO + "/trechos", this::tratarTrechos);
         this.servidor.createContext(PREFIXO + "/reservas", this::tratarReservas);
         this.servidor.createContext(PREFIXO + "/reservas/cancelar", this::tratarCancelarReserva);
+        this.servidor.createContext(PREFIXO + "/reservas/cancelar/preparar", this::tratarPrepararCancelamento);
+        this.servidor.createContext(PREFIXO + "/reservas/cancelar/confirmar", this::tratarConfirmarCancelamento);
+        this.servidor.createContext(PREFIXO + "/reservas/cancelar/abortar", this::tratarAbortarCancelamento);
         this.servidor.createContext(PREFIXO + "/reservas/estado", this::tratarEstadoReserva);
         this.servidor.createContext(PREFIXO + "/tx", this::tratarTx);
         this.servidor.createContext(PREFIXO + "/blockchain/votar", this::tratarVotarBloco);
@@ -135,6 +138,54 @@ public class ServidorApi {
             }
             boolean sucesso = gerenciador.cancelarReservaRemota(login, idReserva);
             responder(ex, 200, Map.of("sucesso", sucesso, "mensagem", sucesso ? "Reserva cancelada no peer." : "Reserva inexistente ou não pertence a este usuário."));
+        } catch (JsonParseException | IllegalArgumentException e) {
+            responder(ex, 400, erro("Payload inválido: " + e.getMessage()));
+        }
+    }
+
+    private void tratarPrepararCancelamento(HttpExchange ex) throws IOException {
+        tratarComandoCancelamento(ex, "preparar");
+    }
+
+    private void tratarConfirmarCancelamento(HttpExchange ex) throws IOException {
+        tratarComandoCancelamento(ex, "confirmar");
+    }
+
+    private void tratarAbortarCancelamento(HttpExchange ex) throws IOException {
+        tratarComandoCancelamento(ex, "abortar");
+    }
+
+    private void tratarComandoCancelamento(HttpExchange ex, String acao) throws IOException {
+        if (!autorizado(ex)) {
+            responder(ex, 401, erro("Token inválido ou ausente."));
+            return;
+        }
+        if (!"POST".equals(ex.getRequestMethod())) {
+            responder(ex, 405, erro("Use POST"));
+            return;
+        }
+        try {
+            JsonObject body = gson.fromJson(leitura(ex), JsonObject.class);
+            String cancelamentoId = body != null && body.has("cancelamentoId")
+                    ? body.get("cancelamentoId").getAsString() : null;
+            String idReserva = body != null && body.has("idReserva")
+                    ? body.get("idReserva").getAsString() : null;
+            String login = body != null && body.has("passageiroLogin")
+                    ? body.get("passageiroLogin").getAsString() : null;
+            if (cancelamentoId == null || cancelamentoId.isBlank()
+                    || (!"abortar".equals(acao)
+                    && (idReserva == null || idReserva.isBlank() || login == null || login.isBlank()))) {
+                responder(ex, 400, erro("Dados obrigatórios para cancelamento ausentes."));
+                return;
+            }
+            boolean sucesso = switch (acao) {
+                case "preparar" -> gerenciador.prepararCancelamentoLocal(cancelamentoId, login, idReserva);
+                case "confirmar" -> gerenciador.confirmarCancelamentoLocal(cancelamentoId, login, idReserva);
+                case "abortar" -> gerenciador.abortarCancelamentoLocal(cancelamentoId);
+                default -> false;
+            };
+            responder(ex, sucesso ? 200 : 409,
+                    Map.of("sucesso", sucesso, "cancelamentoId", cancelamentoId));
         } catch (JsonParseException | IllegalArgumentException e) {
             responder(ex, 400, erro("Payload inválido: " + e.getMessage()));
         }
@@ -286,9 +337,9 @@ private void tratarVotarBloco(HttpExchange ex) throws IOException {
                 responder(ex, 400, erro("Bloco candidato inválido."));
                 return;
             }
-            boolean aprovado = gerenciador.avaliarPropostaDeBloco(candidato);
-            if (aprovado) {
-                responder(ex, 200, Map.of("aprovado", true, "empresaId", empresaId));
+            blockchain.VotoBloco voto = gerenciador.votarPropostaDeBloco(candidato);
+            if (voto != null) {
+                responder(ex, 200, Map.of("aprovado", true, "empresaId", empresaId, "voto", voto));
             } else {
                 responder(ex, 403, Map.of("aprovado", false, "erro", "Bloco rejeitado na validação criptográfica ou de regras."));
             }

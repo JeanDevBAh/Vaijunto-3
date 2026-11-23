@@ -55,10 +55,12 @@ public class MotoristaView extends VBox {
     private final TextField status = new TextField();
     private final Button publicar = new Button("Oferecer carona");
     private final Button listar = new Button("Minhas caronas");
+    private final PainelLedgerView painelLedger;
 
     public MotoristaView(SessaoUsuario sessao, NavegacaoManager navegacao) {
         this.sessao = sessao;
         this.navegacao = navegacao;
+        this.painelLedger = new PainelLedgerView(sessao);
         montarLayout();
     }
 
@@ -121,7 +123,7 @@ public class MotoristaView extends VBox {
 
         conteudo.getChildren().addAll(titulo, formulario, new Label("Rota e preço de cada trecho:"),
                 rotaEditor, controlesRota, publicar, listar, caronas, detalhes,
-                operacoes, trocar, sair, status);
+                operacoes, painelLedger, trocar, sair, status);
 
         ScrollPane rolagem = new ScrollPane(conteudo);
         rolagem.setFitToWidth(true);

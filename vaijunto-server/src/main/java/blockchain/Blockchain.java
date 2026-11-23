@@ -13,7 +13,10 @@ import java.security.PublicKey;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import crypto.CriptoUtil;
 import java.util.Map;
+import java.util.HashSet;
+import java.util.Set;
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
@@ -25,11 +28,18 @@ public class Blockchain {
     private final String caminhoArquivo;
     private final Gson gson;
     private final Map<String, PublicKey> chavesEmpresasConsorcio; //idEmpresa -> PublicKey
+    private final Set<String> emissoresAutorizados;
+    private boolean ledgerCorrompido;
 
     public Blockchain(String caminhoArquivo, Map<String, PublicKey> chavesEmpresasConsorcio) {
         this.caminhoArquivo = caminhoArquivo;
         this.chavesEmpresasConsorcio = chavesEmpresasConsorcio;
-        this.validarEstado = new ValidarEstado();
+        Set<String> emissores = new HashSet<>();
+        for (PublicKey chave : chavesEmpresasConsorcio.values()) {
+            emissores.add(CriptoUtil.chaveParaString(chave));
+        }
+        this.emissoresAutorizados = emissores;
+        this.validarEstado = new ValidarEstado(emissores);
         this.gson = new GsonBuilder().setPrettyPrinting().create();
         this.cadeia = new ArrayList<>();
 
@@ -52,101 +62,181 @@ public class Blockchain {
                     this.cadeia = carregada;
                     this.validarEstado.reconstruirEstado(this.cadeia);
                     System.out.println("[BLOCKCHAIN] Cadeia carregada com sucesso. Blocos: " + cadeia.size());
-                } else {
-                    System.err.println("[BLOCKCHAIN] ALERTA: Cadeia local inválida ou adulterada! Reinicializando vazia para sincronizar.");
+                    return;
                 }
+                ledgerCorrompido = true;
+                System.err.println("[BLOCKCHAIN] ALERTA: Cadeia local inválida ou adulterada! Aguardando sincronização com uma cadeia válida.");
             } catch (Exception e){
+                ledgerCorrompido = true;
                 System.err.println("[BLOCKCHAIN] Erro ao ler arquivo do ledger: " + e.getMessage());
             }
         }
         this.cadeia.clear();
         this.cadeia.add(criarBlocoGenesis());
-        salvarEmDisco();
+        if (!ledgerCorrompido) {
+            salvarEmDisco();
+        }
     }
 
     public synchronized Bloco getUltimoBLoco(){
-        return cadeia.get(cadeia.size()-1);
+        return copiarBloco(cadeia.get(cadeia.size()-1));
     }
 
     public synchronized List<Bloco> getCadeia(){
-        return Collections.unmodifiableList(new ArrayList<>(cadeia));
+        return Collections.unmodifiableList(copiarCadeia(cadeia));
     }
 
     public ValidarEstado getValidarEstado(){
         return validarEstado;
     }
 
+    public synchronized PublicKey getChaveEmpresa(String empresaId) {
+        return chavesEmpresasConsorcio.get(empresaId);
+    }
+
+    public synchronized int getQuorumMinimo() {
+        return chavesEmpresasConsorcio.size() / 2 + 1;
+    }
+
+    public synchronized boolean validarCertificadoQuorum(Bloco bloco) {
+        if (bloco == null || bloco.getVotosQuorum().isEmpty()) {
+            return false;
+        }
+        Set<String> empresasVotantes = new HashSet<>();
+        for (VotoBloco voto : bloco.getVotosQuorum()) {
+            if (voto == null || empresasVotantes.contains(voto.getEmpresaId())) {
+                return false;
+            }
+            PublicKey chave = chavesEmpresasConsorcio.get(voto.getEmpresaId());
+            if (chave == null || !voto.validar(chave, bloco.getHashAtual())) {
+                return false;
+            }
+            empresasVotantes.add(voto.getEmpresaId());
+        }
+        return empresasVotantes.contains(bloco.getEmpresaPropositora())
+                && empresasVotantes.size() >= getQuorumMinimo();
+    }
+
     //Valida um bloco candidato antess de votar nele ou adiciona-lo à cadeia
     public synchronized boolean validarNovoBloco(Bloco novoBloco){
-        Bloco ultimo = getUltimoBLoco();
-// 1. Índice deve ser sequencial
-        if(novoBloco.getIndice() != ultimo.getIndice() +1) return false;
-// 2. Hash anterior deve apontar exatamente para o último bloco local
-        if ( !novoBloco.getHashAnterior().equals(ultimo.getHashAtual())) return false;
-// 3. Recalcula o hash para garantir que não houve alteração nos dados
-        if (!novoBloco.getHashAtual().equals(novoBloco.calcularHash())) return false;
-// 4. Verifica se a empresa propositora pertence ao consórcio e assinou o bloco
-        PublicKey pubEmpresa = chavesEmpresasConsorcio.get(novoBloco.getEmpresaPropositora());
-        if (pubEmpresa == null || !novoBloco.isAssinaturaBlocoValida(pubEmpresa)) return false;
-// 5. Valida cada transação do bloco contra as regras de negócio (saldo, escrow, reputação)
-        for (Transacao tx: novoBloco.getTransacoes()){
-            if(!validarEstado.validarTransacao(tx)) return false;
+        if (ledgerCorrompido || novoBloco == null || !isCadeiaValida(cadeia)) {
+            return false;
         }
-
-        return true;
+        Bloco ultimo = getUltimoBLoco();
+        if (!blocoEstruturalValido(novoBloco, ultimo.getIndice() + 1, ultimo.getHashAtual())
+                || novoBloco.getTransacoes().isEmpty()) {
+            return false;
+        }
+        ValidarEstado estadoCandidato = validarEstado.copiar();
+        return validarTransacoes(novoBloco, estadoCandidato);
     }
 
     public synchronized boolean adicionarBlocoConfirmado(Bloco bloco){
-        if(!validarNovoBloco(bloco)){
+        if (bloco == null) {
             return false;
         }
-        for (Transacao tx : bloco.getTransacoes()){
+        Bloco copia = copiarBloco(bloco);
+        if(!validarNovoBloco(copia) || !validarCertificadoQuorum(copia)){
+            return false;
+        }
+        for (Transacao tx : copia.getTransacoes()){
             validarEstado.aplicarTransacaoNoEstado(tx);
         }
-        cadeia.add(bloco);
+        cadeia.add(copia);
         salvarEmDisco();
         return true;
     }
 
     public boolean isCadeiaValida(List<Bloco> cadeiaParaValidar){
-        if(cadeiaParaValidar == null || cadeiaParaValidar.isEmpty()) return false;
-
-        //Verifica se o bvloco Genesis bate
-        Bloco genesisEsperado = criarBlocoGenesis();
-        if (!cadeiaParaValidar.get(0).getHashAtual().equals(genesisEsperado.getHashAtual())) return false;
-
-        //Verifica o encadeamento criptografico de todos os blocos subsequentres
-        for(int i = 1; i < cadeiaParaValidar.size(); i++){
+        if(cadeiaParaValidar == null || cadeiaParaValidar.isEmpty()
+                || !blocoGenesisValido(cadeiaParaValidar.get(0))) {
+            return false;
+        }
+        ValidarEstado estadoTemporario = new ValidarEstado(emissoresAutorizados);
+        String hashAnterior = cadeiaParaValidar.get(0).getHashAtual();
+        for (int i = 1; i < cadeiaParaValidar.size(); i++) {
             Bloco atual = cadeiaParaValidar.get(i);
-            Bloco anterior = cadeiaParaValidar.get(i-1);
-
-            if(!atual.getHashAtual().equals(atual.calcularHash())) return false;// O conteúdo deste bloco foi adulterado
-
-            if(!atual.getHashAnterior().equals(anterior.getHashAtual())) return false;// O elo com o bloco anterior foi quebrado
-
-            PublicKey pubEmpresa = chavesEmpresasConsorcio.get(atual.getAssinaturaPropositora());
-            if (pubEmpresa != null && !atual.isAssinaturaBlocoValida(pubEmpresa)) return false;// Assinatura do nó propositor inválida
+            if (!blocoEstruturalValido(atual, i, hashAnterior)
+                    || atual.getTransacoes().isEmpty()
+                    || !validarCertificadoQuorum(atual)
+                    || !validarTransacoes(atual, estadoTemporario)) {
+                return false;
+            }
+            hashAnterior = atual.getHashAtual();
         }
         return true;
     }
+
+    private boolean blocoGenesisValido(Bloco genesis) {
+        if (genesis == null) {
+            return false;
+        }
+        try {
+            Bloco esperado = criarBlocoGenesis();
+            return genesis.getIndice() == 0
+                    && genesis.getTimestamp() == 0L
+                    && genesis.getTransacoes() != null
+                    && genesis.getTransacoes().isEmpty()
+                    && genesis.getAssinaturaPropositora() == null
+                    && esperado.getHashAnterior().equals(genesis.getHashAnterior())
+                    && esperado.getEmpresaPropositora().equals(genesis.getEmpresaPropositora())
+                    && esperado.getHashAtual().equals(genesis.getHashAtual())
+                    && genesis.getHashAtual().equals(genesis.calcularHash());
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    private boolean blocoEstruturalValido(Bloco bloco, int indiceEsperado, String hashAnteriorEsperado) {
+        if (bloco == null || bloco.getIndice() != indiceEsperado
+                || bloco.getTransacoes() == null
+                || !hashAnteriorEsperado.equals(bloco.getHashAnterior())
+                || bloco.getHashAtual() == null) {
+            return false;
+        }
+        try {
+            if (!bloco.getHashAtual().equals(bloco.calcularHash())) {
+                return false;
+            }
+            PublicKey chaveEmpresa = chavesEmpresasConsorcio.get(bloco.getEmpresaPropositora());
+            return chaveEmpresa != null && bloco.isAssinaturaBlocoValida(chaveEmpresa);
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    private boolean validarTransacoes(Bloco bloco, ValidarEstado estado) {
+        for (Transacao tx : bloco.getTransacoes()) {
+            if (!estado.validarTransacao(tx)) {
+                return false;
+            }
+            estado.aplicarTransacaoNoEstado(tx);
+        }
+        return true;
+    }
+
+    private Bloco copiarBloco(Bloco bloco) {
+        return gson.fromJson(gson.toJson(bloco), Bloco.class);
+    }
 // Substitui a cadeia local por uma cadeia maior e válida recebida da rede (sincronização/recuperação)
     public synchronized boolean substituirCadeiaSeValida(List<Bloco> novaCadeia){
-        if(novaCadeia.size() > this.cadeia.size() && isCadeiaValida(novaCadeia)){
-            ValidarEstado validarTemp = new ValidarEstado();
-            for(int i = 1; i< novaCadeia.size(); i++){
-                for(Transacao tx: novaCadeia.get(i).getTransacoes()){
-                    if(!validarTemp.validarTransacao(tx)){
-                        return false;// Alguma transação viola as regras de negócio
-                    }
-                    validarTemp.aplicarTransacaoNoEstado(tx);
-                }
-            }
-            this.cadeia = new ArrayList<>(novaCadeia);
-            this.validarEstado.reconstruirEstado(this.cadeia);
-            salvarEmDisco();
+    if(novaCadeia != null && novaCadeia.size() > this.cadeia.size()){
+        List<Bloco> copia = copiarCadeia(novaCadeia);
+        if (!isCadeiaValida(copia)) {
+            return false;
+        }
+        this.cadeia = copia;
+        this.validarEstado.reconstruirEstado(this.cadeia);
+        ledgerCorrompido = false;
+        salvarEmDisco();
             return true;
         }
         return false;
+    }
+
+    private List<Bloco> copiarCadeia(List<Bloco> origem) {
+        Type listType = new TypeToken<ArrayList<Bloco>>() {}.getType();
+        return gson.fromJson(gson.toJson(origem), listType);
     }
 
     // Método auxiliar para o endpoint de Auditoria exigido no Problema 3
@@ -173,5 +263,3 @@ public class Blockchain {
         }
     }
 }
-
-

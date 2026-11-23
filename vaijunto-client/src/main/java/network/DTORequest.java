@@ -37,6 +37,9 @@ public class DTORequest {
 
     // Construtor vazio (necessário para o Gson desserializar direito)
     public DTORequest() {}
+    public DTORequest(String acao) {
+        this.acao = acao;
+    }
 
     // Getters e Setters existentes
     public String getAcao() { return acao; }

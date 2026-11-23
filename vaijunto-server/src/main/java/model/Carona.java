@@ -84,7 +84,8 @@ public class Carona {
             Cidades destino = rotaCidades.get(i + 1);//pega o destino
             double precoDoTrecho = precos.get(i);//associa o preço
             
-            lista.add(new Trecho(this.id, this.empresaId, data, origem, destino, vagas, precoDoTrecho, this.motorista));
+            lista.add(new Trecho(this.id, this.empresaId, data, hora,
+                    origem, destino, vagas, precoDoTrecho, this.motorista));
         }
         return lista;
     }

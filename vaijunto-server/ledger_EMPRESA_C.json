@@ -1,0 +1,49 @@
+[
+  {
+    "indice": 0,
+    "timestamp": 0,
+    "transacoes": [],
+    "hashAnterior": "00000000000000000000000000000000",
+    "empresaPropositora": "GENESIS",
+    "hashAtual": "107529ab6aa60b9c0fb330bfcd5819d889baa87ae3294e8217514a84b62840b7",
+    "votosQuorum": []
+  },
+  {
+    "indice": 1,
+    "timestamp": 1795398016740,
+    "transacoes": [
+      {
+        "id": "64dd0297-0577-4c36-9001-942542e7d5c5",
+        "tipo": "DEPOSITO",
+        "remetente": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAE4Ogirx1b0SnLbgcKSC+w+//2PlgqC6QvKzll+v6wNkskNcI08sWXPBwBNMbZw9QrZmkmygL1EEGsybnyHk19Xg\u003d\u003d",
+        "destinatarios": {
+          "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEwOyodHgt6rX1Q9SSQnC3V3orAxIlFIww6eFJSpfnm447YIRhdWXLiGkldDZy/Sk2vWaiuBaWoVuE0iYqBcRf2g\u003d\u003d": 1000.0
+        },
+        "descricao": "Crédito inicial ao cadastrar",
+        "timestamp": 1795398016697,
+        "assinatura": "MEUCIFgDMLjIQ63UuEQOzwom0aSN7KC0INMGCGLj1hk0W7kMAiEAnVnCDn4r/HVX7AVtsnGG4ztI8Fqc1bhcgLJ1soczr/Q\u003d"
+      }
+    ],
+    "hashAnterior": "107529ab6aa60b9c0fb330bfcd5819d889baa87ae3294e8217514a84b62840b7",
+    "empresaPropositora": "EMPRESA_A",
+    "assinaturaPropositora": "MEUCIQC+7hAQMKjLHhf5ltuGijEhUtTxdkJje/TlmlGld9V1rAIgWXN0I+2lCmmI7prjj1nySGSYVuAkc9T/6wvEOrcoDmw\u003d",
+    "hashAtual": "72da35c7360740e4559bebf2e7e39f8e1267aa5a8120d47d3667c3939c8fc084",
+    "votosQuorum": [
+      {
+        "empresaId": "EMPRESA_A",
+        "hashBloco": "72da35c7360740e4559bebf2e7e39f8e1267aa5a8120d47d3667c3939c8fc084",
+        "assinatura": "MEYCIQDGzxiHNdkyjkMTrKFpwBuJaw1U6xGZNC5wpeq63Z+G/AIhANif6LT5qcIuEJKLLkZEkW2nCyqWM4PpooY93ys4TPAC"
+      },
+      {
+        "empresaId": "EMPRESA_C",
+        "hashBloco": "72da35c7360740e4559bebf2e7e39f8e1267aa5a8120d47d3667c3939c8fc084",
+        "assinatura": "MEYCIQDnV8nlqsYTAgo9OesyBPp7DN9PpSuwA/7SyrXuEkhrWgIhAJn3jXTxNjUi+YSOsFWPtapEQDX0Xi+qCmkjjN1ja5mK"
+      },
+      {
+        "empresaId": "EMPRESA_B",
+        "hashBloco": "72da35c7360740e4559bebf2e7e39f8e1267aa5a8120d47d3667c3939c8fc084",
+        "assinatura": "MEQCIB1b6HnXryL2/z4mC143c12IxS/yzDBPSk2rtemyaHlwAiBtH5RndMI66mt9WnwNBMEfQS11uF5CXNzlwW5j8vM74A\u003d\u003d"
+      }
+    ]
+  }
+]

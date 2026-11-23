@@ -1,5 +1,6 @@
 package com.vaijunto.ui;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Locale;
@@ -13,6 +14,7 @@ import javafx.scene.control.Label;
 import javafx.scene.control.ListCell;
 import javafx.scene.control.ListView;
 import javafx.scene.control.TextField;
+import javafx.scene.control.ScrollPane;
 import javafx.scene.layout.GridPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Region;
@@ -48,10 +50,14 @@ public class PassageiroView extends VBox {
     private final Label labelStatus = new Label();
     private final Button btnBuscar = new Button("Buscar viagens");
     private final Button btnReservar = new Button("Reservar selecionada");
+    private final ComboBox<MotoristaAlvo> motoristasItinerario = new ComboBox<>();
+    private final List<Map<?, ?>> itinerariosEncontrados = new ArrayList<>();
+    private final PainelLedgerView painelLedger;
 
     public PassageiroView(SessaoUsuario sessao, NavegacaoManager navegacao) {
         this.sessao = sessao;
         this.navegacao = navegacao;
+        this.painelLedger = new PainelLedgerView(sessao);
         montarLayout();
     }
 
@@ -99,7 +105,18 @@ public class PassageiroView extends VBox {
             };
         });
         resultados.getSelectionModel().selectedItemProperty()
-                .addListener((obs, antigo, novo) -> btnReservar.setDisable(novo == null));
+                .addListener((obs, antigo, novo) -> {
+                    btnReservar.setDisable(novo == null);
+                    atualizarMotoristasSelecionados(resultados.getSelectionModel().getSelectedIndex());
+                });
+        motoristasItinerario.setPromptText("Motorista para avaliar ou reportar");
+        motoristasItinerario.setMaxWidth(Double.MAX_VALUE);
+        motoristasItinerario.setOnAction(event -> {
+            MotoristaAlvo alvo = motoristasItinerario.getValue();
+            if (alvo != null) {
+                painelLedger.setAlvoMotorista(alvo.login, alvo.chavePublica);
+            }
+        });
 
         HBox reserva = new HBox(8);
         campoReserva.setPromptText("ID da reserva para cancelar");
@@ -116,10 +133,16 @@ public class PassageiroView extends VBox {
         Button btnSair = new Button("Sair");
         btnSair.setOnAction(e -> sair());
 
-        getChildren().addAll(
+        VBox conteudo = new VBox(12,
                 titulo, busca, btnBuscar, resultados, btnReservar,
-                reserva, btnMinhasReservas, reservas, btnVirarMotorista, btnSair, labelStatus
-        );
+                new Label("Motoristas do itinerário (inclui o servidor responsável):"),
+                motoristasItinerario, reserva, btnMinhasReservas, reservas,
+                painelLedger, btnVirarMotorista, btnSair, labelStatus);
+        ScrollPane rolagem = new ScrollPane(conteudo);
+        rolagem.setFitToWidth(true);
+        rolagem.setPannable(true);
+        VBox.setVgrow(rolagem, javafx.scene.layout.Priority.ALWAYS);
+        getChildren().add(rolagem);
         consultarReservas();
     }
 
@@ -150,11 +173,16 @@ public class PassageiroView extends VBox {
                         return;
                     }
                     Object dados = resposta.getDados();
+                    itinerariosEncontrados.clear();
                     if (dados instanceof List<?> lista) {
                         for (Object itinerario : lista) {
+                            if (itinerario instanceof Map<?, ?> mapa) {
+                                itinerariosEncontrados.add(mapa);
+                            }
                             resultados.getItems().add(formatarItinerario(itinerario));
                         }
                     }
+                    motoristasItinerario.getItems().clear();
                     labelStatus.setText(resultados.getItems().isEmpty()
                             ? "Nenhuma viagem encontrada."
                             : "Selecione uma viagem para reservar.");
@@ -181,6 +209,7 @@ public class PassageiroView extends VBox {
                     labelStatus.setText(resposta.getMensagem());
                     if (resposta.isSucesso() && resposta.getDados() != null) {
                         campoReserva.setText(String.valueOf(resposta.getDados()));
+                        painelLedger.setIdItinerario(String.valueOf(resposta.getDados()));
                         consultarReservas();
                     }
                 },
@@ -276,6 +305,45 @@ public class PassageiroView extends VBox {
         btnReservar.setDisable(emAndamento || resultados.getSelectionModel().getSelectedItem() == null);
     }
 
+    private void atualizarMotoristasSelecionados(int indiceItinerario) {
+        motoristasItinerario.getItems().clear();
+        if (indiceItinerario < 0 || indiceItinerario >= itinerariosEncontrados.size()) {
+            return;
+        }
+        Object trechos = itinerariosEncontrados.get(indiceItinerario).get("trechos");
+        if (!(trechos instanceof List<?> lista)) {
+            return;
+        }
+        for (Object item : lista) {
+            if (item instanceof Map<?, ?> trecho) {
+                motoristasItinerario.getItems().add(new MotoristaAlvo(
+                        texto(trecho.get("motorista")),
+                        texto(trecho.get("empresaId")),
+                        texto(trecho.get("chavePublicaMotorista"))));
+            }
+        }
+        if (!motoristasItinerario.getItems().isEmpty()) {
+            motoristasItinerario.getSelectionModel().selectFirst();
+        }
+    }
+
+    private static final class MotoristaAlvo {
+        private final String login;
+        private final String empresa;
+        private final String chavePublica;
+
+        private MotoristaAlvo(String login, String empresa, String chavePublica) {
+            this.login = login;
+            this.empresa = empresa;
+            this.chavePublica = chavePublica;
+        }
+
+        @Override
+        public String toString() {
+            return login + " — servidor " + empresa;
+        }
+    }
+
     private static String mensagemErro(Throwable erro) {
         return erro.getMessage() == null ? erro.getClass().getSimpleName() : erro.getMessage();
     }
@@ -302,18 +370,16 @@ public class PassageiroView extends VBox {
             }
             texto.append('\n');
 
-            Map<?, ?> primeiroTrecho = (Map<?, ?>) lista.get(0);
-            texto.append("Data: ").append(texto(primeiroTrecho.get("data")))
-                    .append(" | Motorista: ").append(texto(primeiroTrecho.get("motorista"))).append('\n');
-            texto.append("Trechos: ");
+            texto.append("Trechos:\n");
             for (int i = 0; i < lista.size(); i++) {
-                if (i > 0) {
-                    texto.append(" | ");
-                }
                 if (lista.get(i) instanceof Map<?, ?> trecho) {
-                    texto.append(nomeCidade(trecho.get("cidadeOrigem")))
+                    texto.append("• ").append(nomeCidade(trecho.get("cidadeOrigem")))
                             .append(" - ").append(nomeCidade(trecho.get("cidadeDestino")))
-                            .append(" (").append(formatarPreco(trecho.get("preco"))).append(')');
+                            .append(" (").append(formatarPreco(trecho.get("preco"))).append(')')
+                            .append(" | Motorista: ").append(texto(trecho.get("motorista")))
+                            .append(" | Servidor: ").append(texto(trecho.get("empresaId")))
+                            .append(" | Data/hora: ").append(texto(trecho.get("data")))
+                            .append(' ').append(texto(trecho.get("hora"))).append('\n');
                 }
             }
         } else {

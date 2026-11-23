@@ -17,6 +17,7 @@ public class Transacao {
     private Integer nota; //usado em AVALIAÇÂO de 1 a 5
     private String descricao; //comentario da avaliação
     private long timestamp;
+    private Long inicioViagemEm;
     private String assinatura;
 
     public Transacao(TipoTransacao tipo, String remetente, Map<String, Double> destinatarios,
@@ -33,8 +34,9 @@ public class Transacao {
 
 
     public String getDadosParaAssinatura(){
-        return id + "|" + tipo + "|" + remetente + "|" + destinatarios.toString() + "|" 
-        + idItinerario + "|" + nota + "|" + descricao + "|" + timestamp;
+        String dados = id + "|" + tipo + "|" + remetente + "|" + destinatarios.toString() + "|"
+                + idItinerario + "|" + nota + "|" + descricao + "|" + timestamp;
+        return inicioViagemEm == null ? dados : dados + "|" + inicioViagemEm;
     }
 
     public void assinarTransacao(PrivateKey chavePrivada){
@@ -42,9 +44,16 @@ public class Transacao {
     }
 
     public boolean isAssinaturaValida(){
-        if (remetente == null || assinatura == null) return false;
-        PublicKey pubKey = CriptoUtil.stringParaChavePublica(remetente);
-        return CriptoUtil.verificarAssnatura(getDadosParaAssinatura(), assinatura, pubKey);
+        if (id == null || id.isBlank() || tipo == null || remetente == null || remetente.isBlank()
+                || destinatarios == null || assinatura == null || assinatura.isBlank()) {
+            return false;
+        }
+        try {
+            PublicKey pubKey = CriptoUtil.stringParaChavePublica(remetente);
+            return CriptoUtil.verificarAssnatura(getDadosParaAssinatura(), assinatura, pubKey);
+        } catch (RuntimeException e) {
+            return false;
+        }
     }
 
 //GETTERS
@@ -74,5 +83,13 @@ public class Transacao {
     }
     public String getAssinatura() {
         return assinatura;
+    }
+
+    public void setInicioViagemEm(Long inicioViagemEm) {
+        this.inicioViagemEm = inicioViagemEm;
+    }
+
+    public Long getInicioViagemEm() {
+        return inicioViagemEm;
     }
 }

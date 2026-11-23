@@ -16,6 +16,7 @@ public class Bloco {
     private String empresaPropositora; //ID ou chabe publica da empresa que criou
     private String assinaturaPropositora; 
     private String hashAtual;
+    private List<VotoBloco> votosQuorum = new ArrayList<>();
 
     public Bloco(int indice, List<Transacao> transacoes, String hashAnterior, String empresaPropositora) {
         this.indice = indice;
@@ -45,6 +46,10 @@ public class Bloco {
         return CriptoUtil.verificarAssnatura(this.hashAtual, assinaturaPropositora, chavePublicaEmpresa);
     }
 
+    public void definirVotosQuorum(List<VotoBloco> votos) {
+        this.votosQuorum = votos == null ? new ArrayList<>() : new ArrayList<>(votos);
+    }
+
     //GETTERS
     public int getIndice() {
         return indice;
@@ -66,5 +71,8 @@ public class Bloco {
     }
     public String getHashAtual() {
         return hashAtual;
+    }
+    public List<VotoBloco> getVotosQuorum() {
+        return votosQuorum == null ? new ArrayList<>() : new ArrayList<>(votosQuorum);
     }
 }

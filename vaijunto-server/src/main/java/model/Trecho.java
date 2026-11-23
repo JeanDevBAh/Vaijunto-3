@@ -17,9 +17,11 @@ public class Trecho {
     private String caronaId;
     private final String empresaId;   // empresa DONA do trecho (só ela decide as vagas)
     private String data;
+    private String hora;
     private Cidades cidadeOrigem;
     private Cidades cidadeDestino;
     private String motorista;
+    private String chavePublicaMotorista;
     private final int totalLugares;
     private int lugaresDisponiveis;
     private double preco;
@@ -27,9 +29,16 @@ public class Trecho {
 
     public Trecho(String caronaId, String empresaId, String data, Cidades cidadeOrigem, Cidades cidadeDestino,
          int totalLugares, double preco, String motorista) {
+        this(caronaId, empresaId, data, null, cidadeOrigem, cidadeDestino, totalLugares, preco, motorista);
+    }
+
+    public Trecho(String caronaId, String empresaId, String data, String hora,
+                  Cidades cidadeOrigem, Cidades cidadeDestino,
+                  int totalLugares, double preco, String motorista) {
         this.caronaId = caronaId;
         this.empresaId = empresaId;
         this.data = data;
+        this.hora = hora;
         this.cidadeOrigem = cidadeOrigem;
         this.cidadeDestino = cidadeDestino;
         this.totalLugares = totalLugares;
@@ -90,6 +99,14 @@ public class Trecho {
         this.data = data;
     }
 
+    public String getHora() {
+        return hora;
+    }
+
+    public void setHora(String hora) {
+        this.hora = hora;
+    }
+
     public Cidades getCidadeOrigem() {
         return cidadeOrigem;
     }
@@ -132,6 +149,14 @@ public class Trecho {
 
     public void setMotorista(String motorista) {
         this.motorista = motorista;
+    }
+
+    public String getChavePublicaMotorista() {
+        return chavePublicaMotorista;
+    }
+
+    public void setChavePublicaMotorista(String chavePublicaMotorista) {
+        this.chavePublicaMotorista = chavePublicaMotorista;
     }
 
     public synchronized List<Usuario> getPassageiros() {

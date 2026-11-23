@@ -58,6 +58,11 @@ public class Evento {
     public String motivo;
     public Long expiraEm;
     public Long proximaTentativaEm;
+    public int tentativasRetry;
+    public Integer indiceBloco;
+    public String hashBloco;
+    public String idReservaCancelamento;
+    public String cancelamentoId;
 
     /** Referência a um trecho: o id da carona mais o par de cidades. */
     public static class TrechoRef {
@@ -195,11 +200,13 @@ public class Evento {
         return e;
     }
 
-    public static Evento txPreparada(String txId, String empresaId, List<String> trechosTx, long expiraEm) {
+    public static Evento txPreparada(String txId, String empresaId, String login,
+                                     List<String> trechosTx, long expiraEm) {
         Evento e = new Evento();
         e.tipo = TipoEvento.TX_PREPARADA;
         e.txId = txId;
         e.empresaId = empresaId;
+        e.login = login;
         e.trechosTx = trechosTx == null ? new ArrayList<>() : new ArrayList<>(trechosTx);
         e.estadoTx = "PREPARADA";
         e.expiraEm = expiraEm;
@@ -241,13 +248,46 @@ public class Evento {
         return e;
     }
 
-    public static Evento txRetryScheduled(String txId, long proximaTentativaEm, String motivo) {
+    public static Evento txRetryScheduled(String txId, long proximaTentativaEm, String decisao,
+                                          List<String> participantes, int tentativas) {
         Evento e = new Evento();
         e.tipo = TipoEvento.TX_RETRY_SCHEDULED;
         e.txId = txId;
         e.proximaTentativaEm = proximaTentativaEm;
-        e.motivo = motivo;
+        e.motivo = decisao;
+        e.participantes = participantes == null ? new ArrayList<>() : new ArrayList<>(participantes);
+        e.tentativasRetry = tentativas;
         e.estadoTx = "RETRY";
+        return e;
+    }
+
+    public static Evento blocoVotoRegistrado(int indiceBloco, String hashBloco) {
+        Evento e = new Evento();
+        e.tipo = TipoEvento.BLOCO_VOTO_REGISTRADO;
+        e.indiceBloco = indiceBloco;
+        e.hashBloco = hashBloco;
+        return e;
+    }
+
+    public static Evento cancelamentoRetryScheduled(String cancelamentoId, String idReserva, String login,
+                                                     List<String> participantes,
+                                                     long proximaTentativaEm, int tentativas, String decisao) {
+        Evento e = new Evento();
+        e.tipo = TipoEvento.CANCELACAO_RETRY_SCHEDULED;
+        e.cancelamentoId = cancelamentoId;
+        e.idReservaCancelamento = idReserva;
+        e.login = login;
+        e.participantes = participantes == null ? new ArrayList<>() : new ArrayList<>(participantes);
+        e.proximaTentativaEm = proximaTentativaEm;
+        e.tentativasRetry = tentativas;
+        e.motivo = decisao;
+        return e;
+    }
+
+    public static Evento cancelamentoRetryConcluida(String cancelamentoId) {
+        Evento e = new Evento();
+        e.tipo = TipoEvento.CANCELACAO_RETRY_CONCLUIDA;
+        e.cancelamentoId = cancelamentoId;
         return e;
     }
 }

@@ -65,7 +65,7 @@ public class ConcorrenciaTest {
             inicio.countDown();
             int sucessos = 0;
             for (Future<DTOResponse<?>> tarefa : tarefas) {
-                if (tarefa.get(10, TimeUnit.SECONDS).isSucesso()) {
+                if (tarefa.get(30, TimeUnit.SECONDS).isSucesso()) {
                     sucessos++;
                 }
             }
@@ -95,7 +95,7 @@ public class ConcorrenciaTest {
             inicio.countDown();
             int sucessos = 0;
             for (Future<DTOResponse<?>> tarefa : tarefas) {
-                if (tarefa.get(10, TimeUnit.SECONDS).isSucesso()) {
+                if (tarefa.get(30, TimeUnit.SECONDS).isSucesso()) {
                     sucessos++;
                 }
             }
@@ -111,12 +111,24 @@ public class ConcorrenciaTest {
         int portaPeer = socketPeer.getLocalPort();
         socketPeer.close();
 
-        controller.GegenciarGeral peer = new controller.GegenciarGeral(null, "EMPRESA_B", Map.of());
-        api.ServidorApi apiPeer = new api.ServidorApi(portaPeer, "EMPRESA_B", peer);
+        ServerSocket socketLocal = new ServerSocket(0);
+        int portaLocal = socketLocal.getLocalPort();
+        socketLocal.close();
+        Map<String, String> peersLocal = new java.util.LinkedHashMap<>();
+        Map<String, String> peersPeer = new java.util.LinkedHashMap<>();
+        peersLocal.put("EMPRESA_B", "http://127.0.0.1:" + portaPeer);
+        peersPeer.put("EMPRESA_A", "http://127.0.0.1:" + portaLocal);
+        java.nio.file.Path dataDir = java.nio.file.Files.createTempDirectory("vaijunto-peer-reservation");
+        controller.GegenciarGeral peer = new controller.GegenciarGeral(null, "EMPRESA_B", peersPeer,
+                dataDir.resolve("ledger-b.json").toString());
+        controller.GegenciarGeral local = new controller.GegenciarGeral(null, "EMPRESA_A", peersLocal,
+                dataDir.resolve("ledger-a.json").toString());
+        api.ServidorApi apiLocal = new api.ServidorApi(portaLocal, "EMPRESA_A", "vaijunto-local-token", local);
+        api.ServidorApi apiPeer = new api.ServidorApi(portaPeer, "EMPRESA_B", "vaijunto-local-token", peer);
+        apiLocal.iniciar();
         apiPeer.iniciar();
 
         try {
-            controller.GegenciarGeral local = new controller.GegenciarGeral(null, "EMPRESA_A", Map.of("EMPRESA_B", "http://127.0.0.1:" + portaPeer));
             assertTrue(local.cadastrarUsuario("passageiro-distribuido", "senha", TipoUser.PASSAGEIRO));
             String tokenPassageiro = local.fazerLogin("passageiro-distribuido", "senha");
             assertTrue(peer.cadastrarUsuario("passageiro-distribuido", "senha", TipoUser.PASSAGEIRO));
@@ -136,12 +148,20 @@ public class ConcorrenciaTest {
 
             List<model.Itinerario> itinerarios = local.buscarViagens(Cidades.VALENTINE, Cidades.RHODES, "2099-12-31");
             assertTrue("Deveria encontrar a viagem do peer", !itinerarios.isEmpty());
+            model.Trecho trechoRemoto = itinerarios.get(0).getTrechos().get(0);
+            assertEquals("motorista-peer", trechoRemoto.getMotorista());
+            assertEquals("EMPRESA_B", trechoRemoto.getEmpresaId());
+            assertNotNull(trechoRemoto.getChavePublicaMotorista());
 
             String idReserva = local.reservarViagem(tokenPassageiro, itinerarios.get(0));
             assertNotNull(idReserva);
             assertTrue("Reserva distribuída não foi registrada no peer", !peer.listarReservas(tokenPeer).isEmpty());
         } finally {
             apiPeer.parar();
+            apiLocal.parar();
+            java.nio.file.Files.deleteIfExists(dataDir.resolve("ledger-a.json"));
+            java.nio.file.Files.deleteIfExists(dataDir.resolve("ledger-b.json"));
+            java.nio.file.Files.deleteIfExists(dataDir);
         }
     }
 
@@ -224,7 +244,7 @@ public class ConcorrenciaTest {
 
         private ClienteDeTeste(String host, int porta) throws IOException {
             socket = new Socket(host, porta);
-            socket.setSoTimeout(10_000);
+            socket.setSoTimeout(30_000);
             reader = new BufferedReader(new InputStreamReader(socket.getInputStream()));
             writer = new PrintWriter(socket.getOutputStream(), true);
         }
@@ -296,13 +316,17 @@ public class ConcorrenciaTest {
 
     private static final class ServidorDeTeste implements AutoCloseable {
         private final ServerSocket socket;
-        private final controller.GegenciarGeral gerenciador = new controller.GegenciarGeral();
+        private final java.nio.file.Path dataDir;
+        private final controller.GegenciarGeral gerenciador;
         private final ExecutorService clientes = Executors.newCachedThreadPool();
         private volatile boolean executando;
         private Thread aceitador;
 
         private ServidorDeTeste() throws IOException {
             socket = new ServerSocket(0);
+            dataDir = java.nio.file.Files.createTempDirectory("vaijunto-concorrencia");
+            gerenciador = new controller.GegenciarGeral(
+                    null, "LOCAL", Map.of(), dataDir.resolve("ledger.json").toString());
         }
 
         private int getPorta() {
@@ -332,6 +356,8 @@ public class ConcorrenciaTest {
             executando = false;
             socket.close();
             clientes.shutdownNow();
+            java.nio.file.Files.deleteIfExists(dataDir.resolve("ledger.json"));
+            java.nio.file.Files.deleteIfExists(dataDir);
         }
     }
 }

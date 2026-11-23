@@ -307,17 +307,10 @@ private DTOResponse<?> tratarCancelarReserva(DTORequest request) {
             return new DTOResponse<>(false, "Token e idReserva são obrigatórios.");
         }
 
-        boolean tardio = Boolean.TRUE.equals(request.getCancelamentoTardio());
-        String idItinerario = !isBlank(request.getIdItinerario()) ? request.getIdItinerario() : request.getIdReserva();
-
-        boolean sucessoVaga = gegenciador.cancelarReserva(request.getToken(), request.getIdReserva());
-        boolean sucessoLedger = gegenciador.cancelarComEstornoLedger(request.getToken(), idItinerario, tardio);
-
-        boolean sucessoTotal = sucessoVaga && sucessoLedger;
-        return new DTOResponse<>(sucessoTotal, sucessoTotal
-                ? (tardio ? "Reserva cancelada com retenção tardia (70% estornado / 30% multa)."
-                          : "Reserva cancelada com estorno integral (100%).")
-                : "Não foi possível cancelar a reserva ou estornar os créditos.");
+        boolean sucesso = gegenciador.cancelarViagem(request.getToken(), request.getIdReserva());
+        return new DTOResponse<>(sucesso, sucesso
+                ? "Cancelamento registrado; assentos e ledger serão confirmados de forma coordenada."
+                : "Não foi possível cancelar a reserva (reserva, horário ou participante inválido/indisponível).");
     }
 
     private DTOResponse<?> tratarMinhasReservas(DTORequest request) {

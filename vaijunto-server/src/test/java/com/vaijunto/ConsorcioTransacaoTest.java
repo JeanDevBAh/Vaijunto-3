@@ -3,6 +3,7 @@ package com.vaijunto;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import java.io.IOException;
@@ -54,9 +55,12 @@ public class ConsorcioTransacaoTest {
         peersC.put("EMPRESA_A", a.baseUrl);
         peersC.put("EMPRESA_B", b.baseUrl);
 
-        a.geral = new GegenciarGeral(new Wal(a.walPath), "EMPRESA_A", peersA);
-        b.geral = new GegenciarGeral(new Wal(b.walPath), "EMPRESA_B", peersB);
-        c.geral = new GegenciarGeral(new Wal(c.walPath), "EMPRESA_C", peersC);
+        a.geral = new GegenciarGeral(new Wal(a.walPath), "EMPRESA_A", peersA,
+                Path.of(a.walPath).resolveSibling("ledger.json").toString());
+        b.geral = new GegenciarGeral(new Wal(b.walPath), "EMPRESA_B", peersB,
+                Path.of(b.walPath).resolveSibling("ledger.json").toString());
+        c.geral = new GegenciarGeral(new Wal(c.walPath), "EMPRESA_C", peersC,
+                Path.of(c.walPath).resolveSibling("ledger.json").toString());
 
         a.api = new ServidorApi(a.portaHttp, "EMPRESA_A", TOKEN, a.geral);
         b.api = new ServidorApi(b.portaHttp, "EMPRESA_B", TOKEN, b.geral);
@@ -158,10 +162,15 @@ public class ConsorcioTransacaoTest {
         String token = empresaA.geral.fazerLogin(login, "senha");
         String txId = empresaA.geral.reservarViagem(token, itinerarios.get(0));
         assertNotNull(txId);
+        Map<String, Object> carteira = empresaA.geral.consultarCarteiraEReputacao(token);
+        assertEquals(982.0, ((Number) carteira.get("saldoDisponivel")).doubleValue(), 0.0001);
+        assertEquals(18.0, ((Number) carteira.get("saldoBloqueado")).doubleValue(), 0.0001);
 
         String estadoDepois = empresaA.geral.getStatusTxLocal(txId);
         assertTrue("Estado inesperado: " + estadoDepois,
-                "COMMIT".equalsIgnoreCase(estadoDepois) || "RETRY".equalsIgnoreCase(estadoDepois));
+                "COMMIT".equalsIgnoreCase(estadoDepois)
+                        || "COMMIT_CONFIRMADO".equalsIgnoreCase(estadoDepois)
+                        || "RETRY".equalsIgnoreCase(estadoDepois));
 
         boolean okPrepare = empresaA.geral.prepararTxLocal(txId, login, itinerarios.get(0).getTrechos(), 5_000L);
         boolean okCommit = empresaA.geral.confirmarTxLocal(txId);
@@ -169,7 +178,146 @@ public class ConsorcioTransacaoTest {
 
         assertTrue(okPrepare);
         assertTrue(okCommit);
-        assertTrue(okAbort);
+        assertFalse("Uma transação COMMIT não pode ser abortada.", okAbort);
+        assertTrue(empresaA.geral.listarReservas(token).stream()
+                .anyMatch(reserva -> reserva.getId().equals(txId)));
+    }
+
+    @Test
+    public void saldoInsuficienteAbortaPrepareELiberaAssentos() throws Exception {
+        ServidorNode empresaA = nodes.get(0);
+        ServidorNode empresaB = nodes.get(1);
+
+        assertTrue(empresaB.geral.cadastrarUsuario("motorista-sem-saldo", "senha", TipoUser.MOTORISTA));
+        String tokenMotorista = empresaB.geral.fazerLogin("motorista-sem-saldo", "senha");
+        String idCarona = empresaB.geral.oferecerCarona(
+                tokenMotorista,
+                List.of(Cidades.VALENTINE, Cidades.RHODES),
+                "2099-12-31",
+                "13:00",
+                1,
+                true,
+                List.of(1500.0));
+        assertNotNull(idCarona);
+
+        String loginPassageiro = "passageiro-sem-saldo";
+        assertTrue(empresaA.geral.cadastrarUsuario(loginPassageiro, "senha", TipoUser.PASSAGEIRO));
+        String tokenPassageiro = empresaA.geral.fazerLogin(loginPassageiro, "senha");
+        List<Itinerario> itinerarios = empresaA.geral.buscarViagens(
+                Cidades.VALENTINE, Cidades.RHODES, "2099-12-31");
+        assertFalse(itinerarios.isEmpty());
+
+        assertNull(empresaA.geral.reservarViagem(tokenPassageiro, itinerarios.get(0)));
+
+        Map<String, Object> carteira = empresaA.geral.consultarCarteiraEReputacao(tokenPassageiro);
+        assertEquals(1000.0, ((Number) carteira.get("saldoDisponivel")).doubleValue(), 0.0001);
+        assertEquals(0.0, ((Number) carteira.get("saldoBloqueado")).doubleValue(), 0.0001);
+        assertEquals(1, empresaB.geral.getTrechosData("2099-12-31").get(0).getLugaresDisponiveis());
+    }
+
+    @Test
+    public void rollbackDistribuidoERepetidoAposPeerRetornar() throws Exception {
+        ServidorNode empresaA = nodes.get(0);
+        ServidorNode empresaB = nodes.get(1);
+        ServidorNode empresaC = nodes.get(2);
+        String data = "2099-12-31";
+
+        assertTrue(empresaA.geral.cadastrarUsuario("motorista-rollback-a", "senha", TipoUser.MOTORISTA));
+        String tokenMotoristaA = empresaA.geral.fazerLogin("motorista-rollback-a", "senha");
+        assertNotNull(empresaA.geral.oferecerCarona(
+                tokenMotoristaA, List.of(Cidades.VALENTINE, Cidades.RHODES),
+                data, "14:00", 1, true, List.of(10.0)));
+
+        assertTrue(empresaB.geral.cadastrarUsuario("motorista-rollback-b", "senha", TipoUser.MOTORISTA));
+        String tokenMotoristaB = empresaB.geral.fazerLogin("motorista-rollback-b", "senha");
+        assertNotNull(empresaB.geral.oferecerCarona(
+                tokenMotoristaB, List.of(Cidades.RHODES, Cidades.STRAWBERRY),
+                data, "15:00", 1, true, List.of(10.0)));
+
+        String loginPassageiro = "passageiro-rollback";
+        assertTrue(empresaC.geral.cadastrarUsuario(loginPassageiro, "senha", TipoUser.PASSAGEIRO));
+        String tokenPassageiro = empresaC.geral.fazerLogin(loginPassageiro, "senha");
+        List<Itinerario> itinerarios = empresaC.geral.buscarViagens(
+                Cidades.VALENTINE, Cidades.STRAWBERRY, data);
+        assertFalse("Deveria encontrar o itinerário com trechos de A e B.", itinerarios.isEmpty());
+
+        empresaB.api.parar();
+        assertNull(empresaC.geral.reservarViagem(tokenPassageiro, itinerarios.get(0)));
+
+        List<wal.Evento> eventos;
+        try (Wal wal = new Wal(empresaC.walPath)) {
+            eventos = wal.recuperar();
+        }
+        String txId = eventos.stream()
+                .filter(evento -> evento.tipo == wal.TipoEvento.TX_ABORT)
+                .reduce((anterior, atual) -> atual)
+                .map(evento -> evento.txId)
+                .orElseThrow(() -> new AssertionError("A decisão ABORT deveria estar persistida no WAL."));
+
+        assertEquals(1, empresaA.geral.getTrechosData(data).get(0).getLugaresDisponiveis());
+        assertEquals("RETRY", empresaC.geral.getStatusTxLocal(txId));
+
+        empresaB.api = new ServidorApi(empresaB.portaHttp, "EMPRESA_B", TOKEN, empresaB.geral);
+        empresaB.api.iniciar();
+
+        long deadline = System.currentTimeMillis() + 15_000L;
+        while (System.currentTimeMillis() < deadline
+                && !"ABORT_CONFIRMADO".equalsIgnoreCase(empresaC.geral.getStatusTxLocal(txId))) {
+            Thread.sleep(100L);
+        }
+
+        assertEquals("ABORT_CONFIRMADO", empresaC.geral.getStatusTxLocal(txId));
+        Trecho trechoB = empresaB.geral.getTrechosData(data).get(0);
+        assertEquals(1, trechoB.getLugaresDisponiveis());
+        assertFalse("Prepare atrasado não pode reabrir uma transação abortada.",
+                empresaB.geral.prepararTxLocal(txId, loginPassageiro, List.of(trechoB), 5_000L));
+    }
+
+    @Test
+    public void cancelamentoCalculadoNoServidorLiberaTodosOsTrechosAposCommitFinanceiro() throws Exception {
+        ServidorNode empresaA = nodes.get(0);
+        ServidorNode empresaB = nodes.get(1);
+        ServidorNode empresaC = nodes.get(2);
+        String data = "2099-12-31";
+
+        assertTrue(empresaA.geral.cadastrarUsuario("motorista-cancelamento-a", "senha", TipoUser.MOTORISTA));
+        String tokenMotoristaA = empresaA.geral.fazerLogin("motorista-cancelamento-a", "senha");
+        assertNotNull(empresaA.geral.oferecerCarona(
+                tokenMotoristaA, List.of(Cidades.VALENTINE, Cidades.RHODES),
+                data, "14:00", 1, true, List.of(10.0)));
+        Trecho trechoA = empresaA.geral.getTrechosData(data).get(0);
+
+        assertTrue(empresaB.geral.cadastrarUsuario("motorista-cancelamento-b", "senha", TipoUser.MOTORISTA));
+        String tokenMotoristaB = empresaB.geral.fazerLogin("motorista-cancelamento-b", "senha");
+        assertNotNull(empresaB.geral.oferecerCarona(
+                tokenMotoristaB, List.of(Cidades.RHODES, Cidades.STRAWBERRY),
+                data, "15:00", 1, true, List.of(10.0)));
+        Trecho trechoB = empresaB.geral.getTrechosData(data).get(0);
+
+        String login = "passageiro-cancelamento";
+        assertTrue(empresaC.geral.cadastrarUsuario(login, "senha", TipoUser.PASSAGEIRO));
+        String token = empresaC.geral.fazerLogin(login, "senha");
+        List<Itinerario> itinerarios = empresaC.geral.buscarViagens(
+                Cidades.VALENTINE, Cidades.STRAWBERRY, data);
+        assertFalse(itinerarios.isEmpty());
+
+        String txId = empresaC.geral.reservarViagem(token, itinerarios.get(0));
+        assertNotNull(txId);
+        assertEquals(980.0,
+                ((Number) empresaC.geral.consultarCarteiraEReputacao(token).get("saldoDisponivel")).doubleValue(),
+                0.0001);
+        assertEquals(0, trechoA.getLugaresDisponiveis());
+        assertEquals(0, trechoB.getLugaresDisponiveis());
+
+        assertTrue("O cliente não deve escolher se o cancelamento é tardio.",
+                empresaC.geral.cancelarViagem(token, txId));
+
+        assertEquals(1000.0,
+                ((Number) empresaC.geral.consultarCarteiraEReputacao(token).get("saldoDisponivel")).doubleValue(),
+                0.0001);
+        assertEquals(1, trechoA.getLugaresDisponiveis());
+        assertEquals(1, trechoB.getLugaresDisponiveis());
+        assertTrue(blockchainCancelado(empresaC.geral.getCadeiaBlockchain(), txId));
     }
 
     @Test
@@ -177,7 +325,8 @@ public class ConsorcioTransacaoTest {
         Path tmp = Files.createTempDirectory("vaijunto-recovery-");
         String walPath = tmp.resolve("wal.log").toString();
 
-        GegenciarGeral empresa = new GegenciarGeral(new wal.Wal(walPath), "EMPRESA_A", new LinkedHashMap<>());
+        GegenciarGeral empresa = new GegenciarGeral(new wal.Wal(walPath), "EMPRESA_A", new LinkedHashMap<>(),
+                tmp.resolve("ledger.json").toString());
         assertTrue(empresa.cadastrarUsuario("motorista-recovery", "senha", TipoUser.MOTORISTA));
         String tokenMotorista = empresa.fazerLogin("motorista-recovery", "senha");
         String caronaId = empresa.oferecerCarona(
@@ -198,10 +347,23 @@ public class ConsorcioTransacaoTest {
         String txId = empresa.reservarViagem(tokenPassageiro, itinerarios.get(0));
         assertNotNull(txId);
 
-        GegenciarGeral reiniciada = new GegenciarGeral(new wal.Wal(walPath), "EMPRESA_A", new LinkedHashMap<>());
+        GegenciarGeral reiniciada = new GegenciarGeral(new wal.Wal(walPath), "EMPRESA_A", new LinkedHashMap<>(),
+                tmp.resolve("ledger.json").toString());
         String estado = reiniciada.getStatusTxLocal(txId);
         assertTrue("Taxa não recuperada do WAL: " + estado,
-                "COMMIT".equalsIgnoreCase(estado) || "RETRY".equalsIgnoreCase(estado) || "INICIADA".equalsIgnoreCase(estado));
+                "COMMIT".equalsIgnoreCase(estado)
+                        || "COMMIT_CONFIRMADO".equalsIgnoreCase(estado)
+                        || "RETRY".equalsIgnoreCase(estado)
+                        || "INICIADA".equalsIgnoreCase(estado));
+        String tokenReiniciada = reiniciada.fazerLogin("passageiro-recovery", "senha");
+        assertTrue(reiniciada.listarReservas(tokenReiniciada).stream()
+                .anyMatch(reserva -> reserva.getId().equals(txId)));
+    }
+
+    private boolean blockchainCancelado(List<blockchain.Bloco> cadeia, String txId) {
+        return cadeia.stream().flatMap(bloco -> bloco.getTransacoes().stream())
+                .anyMatch(tx -> tx.getTipo() == blockchain.TipoTransacao.CANCELAMENTO
+                        && txId.equals(tx.getIdItinerario()));
     }
 
     private ServidorNode novoNo(String empresaId, Map<String, String> peers) throws IOException {

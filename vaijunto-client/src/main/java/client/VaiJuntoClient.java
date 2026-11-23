@@ -202,6 +202,53 @@ public final class VaiJuntoClient implements Closeable {
         request.setToken(Objects.requireNonNull(token));
         return enviar(request);
     }
+
+    public DTOResponse<?> depositar(String token, double valor) throws IOException {
+        DTORequest request = new DTORequest("DEPOSITAR");
+        request.setToken(Objects.requireNonNull(token));
+        request.setValor(valor);
+        return enviar(request);
+    }
+
+    public DTOResponse<?> concluirViagem(String token, String idItinerario) throws IOException {
+        DTORequest request = new DTORequest("CONCLUIR_VIAGEM");
+        request.setToken(Objects.requireNonNull(token));
+        request.setIdItinerario(Objects.requireNonNull(idItinerario));
+        return enviar(request);
+    }
+
+    public DTOResponse<?> avaliar(String token, String chavePublicaAlvo, String idItinerario,
+                                  int nota, String descricao) throws IOException {
+        DTORequest request = new DTORequest("AVALIAR");
+        request.setToken(Objects.requireNonNull(token));
+        request.setChavePublicaAlvo(Objects.requireNonNull(chavePublicaAlvo));
+        request.setIdItinerario(Objects.requireNonNull(idItinerario));
+        request.setNota(nota);
+        request.setDescricao(descricao);
+        return enviar(request);
+    }
+
+    public DTOResponse<?> registrarOcorrencia(String token, String chavePublicaAlvo,
+                                               String idItinerario, String descricao) throws IOException {
+        DTORequest request = new DTORequest("OCORRENCIA");
+        request.setToken(Objects.requireNonNull(token));
+        request.setChavePublicaAlvo(Objects.requireNonNull(chavePublicaAlvo));
+        request.setIdItinerario(Objects.requireNonNull(idItinerario));
+        request.setDescricao(Objects.requireNonNull(descricao));
+        return enviar(request);
+    }
+
+    public DTOResponse<?> consultarCarteira(String token) throws IOException {
+        DTORequest request = new DTORequest("CONSULTAR_CARTEIRA");
+        request.setToken(Objects.requireNonNull(token));
+        return enviar(request);
+    }
+
+    public DTOResponse<?> auditarLedger(String filtro) throws IOException {
+        DTORequest request = new DTORequest("AUDITAR_LEDGER");
+        request.setIdItinerario(Objects.requireNonNull(filtro));
+        return enviar(request);
+    }
     
     @Override
     public void close() throws IOException {

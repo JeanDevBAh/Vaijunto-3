@@ -10,6 +10,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeParseException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
@@ -23,7 +28,11 @@ import blockchain.TipoTransacao;
 import blockchain.Blockchain;
 import blockchain.Bloco;
 import blockchain.ConsensoService;
+import blockchain.Transacao;
+import blockchain.ValidarEstado;
+import blockchain.VotoBloco;
 import config.Config;
+import crypto.CriptoUtil;
 import model.Carona;
 import model.Cidades;
 import model.Grafo;
@@ -64,7 +73,10 @@ public class GegenciarGeral {
     private final Map<String, ReservaDistribuidaPendente> reservasDistribuidasPendentes = new ConcurrentHashMap<>();
     private final Map<String, String> transacoesLocais = new ConcurrentHashMap<>();
     private final Map<String, List<String>> transacoesParticipantes = new ConcurrentHashMap<>();
+    private final Map<String, String> decisoesTx = new ConcurrentHashMap<>();
+    private final Map<Integer, String> votosBlocosEmitidos = new ConcurrentHashMap<>();
     private final Map<String, RetryTx> filaRetentativas = new ConcurrentHashMap<>();
+    private final Map<String, RetryCancelamento> filaRetentativasCancelamento = new ConcurrentHashMap<>();
     private final ScheduledExecutorService executorRetentativas = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "tx-retry");
         t.setDaemon(true);
@@ -90,6 +102,10 @@ public class GegenciarGeral {
     }
 
     public GegenciarGeral(Wal wal, String empresaId, Map<String, String> peers) {
+        this(wal, empresaId, peers, null);
+    }
+
+    public GegenciarGeral(Wal wal, String empresaId, Map<String, String> peers, String caminhoLedger) {
         this.grafo = new Grafo();
         this.empresaId = empresaId;
         this.wal = wal;
@@ -100,13 +116,12 @@ public class GegenciarGeral {
         this.clienteConsorcio = new ClienteConsorcio();
 
         if (wal != null) {
-            List<Evento> eventos = wal.recuperar();
-            for (Evento e : eventos) {
+            List<Evento> eventosRecuperados = wal.recuperar();
+            for (Evento e : eventosRecuperados) {
                 aplicarEvento(e);
             }
             reconciliarReservasPendentes();
-            reconciliarTransacoesPendentes();
-            System.out.println("[RECUPERACAO] " + eventos.size() + " eventos reproduzidos do log.");
+            System.out.println("[RECUPERACAO] " + eventosRecuperados.size() + " eventos reproduzidos do log.");
         }
         executorRetentativas.scheduleWithFixedDelay(this::processarRetentativasPendentes, 2, 2, TimeUnit.SECONDS);
         java.security.KeyPair parLocal = crypto.CriptoUtil.gerarParDeChavesDeterministico(empresaId);
@@ -115,9 +130,14 @@ public class GegenciarGeral {
         for (String peerId : this.peers.keySet()) {
             this.chavesEmpresasConsorcio.put(peerId, crypto.CriptoUtil.gerarParDeChavesDeterministico(peerId).getPublic());
         }
-        String caminhoLedger = "ledger_" + empresaId + ".json";
-        this.blockchain = new Blockchain(caminhoLedger, this.chavesEmpresasConsorcio);
-        this.consensoService = new ConsensoService(empresaId, chavePrivadaEmpresa, blockchain, new MonitorPeers(this.peers, clienteConsorcio, 5000), clienteConsorcio);
+        String caminhoLedgerEfetivo = caminhoLedger == null || caminhoLedger.isBlank()
+                ? "ledger_" + empresaId + ".json" : caminhoLedger;
+        this.blockchain = new Blockchain(caminhoLedgerEfetivo, this.chavesEmpresasConsorcio);
+        this.consensoService = new ConsensoService(empresaId, chavePrivadaEmpresa, blockchain,
+                new MonitorPeers(this.peers, clienteConsorcio, 5000), clienteConsorcio,
+                this.peers, wal, votosBlocosEmitidos);
+        executorRetentativas.scheduleWithFixedDelay(
+                this::processarRetentativasCancelamento, 2, 2, TimeUnit.SECONDS);
     }
 
 
@@ -143,25 +163,53 @@ public class GegenciarGeral {
                 break;
             case TX_PREPARADA:
                 registrarEstadoTransacao(e.txId, "PREPARADA");
+                recuperarPreparacaoTx(e);
                 break;
             case TX_COMMIT:
+                registrarDecisaoTx(e.txId, "COMMIT");
+                reservaService.aplicarConfirmacaoTx(e.txId);
                 registrarEstadoTransacao(e.txId, "COMMIT");
                 break;
             case TX_ABORT:
-                registrarEstadoTransacao(e.txId, "ABORT"); break;
+                if (!"COMMIT".equalsIgnoreCase(decisoesTx.get(e.txId))) {
+                    reservaService.abortarTx(e.txId);
+                    registrarDecisaoTx(e.txId, "ABORT");
+                    registrarEstadoTransacao(e.txId, "ABORT");
+                }
+                break;
             case TX_COMMIT_CONFIRMADO:
                 registrarEstadoTransacao(e.txId, "COMMIT_CONFIRMADO"); break;
             case TX_ABORT_CONFIRMADO:
                 registrarEstadoTransacao(e.txId, "ABORT_CONFIRMADO"); break;
             case TX_RETRY_SCHEDULED:
-                registrarEstadoTransacao(e.txId, "RETRY"); break;
+                registrarEstadoTransacao(e.txId, "RETRY");
+                registrarRetryTx(e);
+                break;
+            case BLOCO_VOTO_REGISTRADO:
+                if (e.indiceBloco != null && e.hashBloco != null) {
+                    votosBlocosEmitidos.put(e.indiceBloco, e.hashBloco);
+                }
+                break;
+            case CANCELACAO_RETRY_SCHEDULED:
+                registrarRetryCancelamento(e);
+                break;
+            case CANCELACAO_RETRY_CONCLUIDA:
+                filaRetentativasCancelamento.remove(e.cancelamentoId);
+                break;
         }
     }
     // ==========================================
     // FLUXOS DE USUÁRIO (Encaminha para o UserService)
     // ==========================================
     public boolean cadastrarUsuario(String login, String senha, TipoUser tipo) {
-        return userService.cadastrarUsuario(login, senha, tipo);
+        if (!userService.cadastrarUsuario(login, senha, tipo)) {
+            return false;
+        }
+        Usuario usuario = userService.buscarPorLogin(login);
+        if (usuario != null) {
+            emitirCreditosInicial(usuario, 1000.0);
+        }
+        return true;
     }
 
     public String fazerLogin(String login, String senha) {
@@ -222,11 +270,21 @@ public class GegenciarGeral {
     // ==========================================
 public void setMonitorPeers(MonitorPeers monitorPeers) {
         this.monitorPeers = monitorPeers;
-        this.consensoService = new ConsensoService(empresaId, chavePrivadaEmpresa, blockchain, monitorPeers, clienteConsorcio);
+    this.consensoService = new ConsensoService(empresaId, chavePrivadaEmpresa, blockchain,
+            monitorPeers, clienteConsorcio, peers, wal, votosBlocosEmitidos);
+        consensoService.sincronizarComRede();
+        reconciliarTransacoesPendentes();
     }
 
     public List<Itinerario> buscarViagens(Cidades origem, Cidades destino, String data) {
         List<Trecho> trechos = new ArrayList<>(caronaService.listarTrechosPorData(data));
+        for (Trecho trecho : trechos) {
+            String chaveMotorista = getChavePublicaUsuario(trecho.getMotorista());
+            trecho.setChavePublicaMotorista(chaveMotorista);
+            if (chaveMotorista != null) {
+                carteirasMotoristas.put(trecho.getTrechoId(), chaveMotorista);
+            }
+        }
         List<CompletableFuture<List<Trecho>>> tarefas = new ArrayList<>();
 
         for (Map.Entry<String, String> peer : peers.entrySet()) {
@@ -247,7 +305,10 @@ public void setMonitorPeers(MonitorPeers monitorPeers) {
                         }
                         Cidades origemRef = Cidades.fromString(ref.origem);
                         Cidades destinoRef = Cidades.fromString(ref.destino);
-                        trechosRemotos.add(new Trecho(ref.caronaId, ref.empresaId, ref.data, origemRef, destinoRef, ref.vagas, ref.preco, empresa));
+                        Trecho trechoRemoto = new Trecho(ref.caronaId, ref.empresaId, ref.data, ref.hora,
+                                origemRef, destinoRef, ref.vagas, ref.preco, ref.motoristaLogin);
+                        trechoRemoto.setChavePublicaMotorista(ref.chavePublicaMotorista);
+                        trechosRemotos.add(trechoRemoto);
                     }
                     return trechosRemotos;
                 } catch (RuntimeException e) {
@@ -325,6 +386,10 @@ public String reservarViagem(String token, Itinerario itinerario) {
         if (itinerario == null || itinerario.getTrechos().isEmpty()) {
             return null;
         }
+        Long timestampPartida = calcularTimestampPartida(itinerario);
+        if (timestampPartida == null) {
+            return null;
+        }
 
         List<Trecho> trechosOrdenados = new ArrayList<>(itinerario.getTrechos());
         trechosOrdenados.sort(Comparator.comparing(Trecho::getTrechoId));
@@ -345,91 +410,104 @@ public String reservarViagem(String token, Itinerario itinerario) {
             wal.adicionar(Evento.txIniciada(txId, passageiro.getLogin(), participantes, trechosTx));
         }
         registrarEstadoTransacao(txId, "INICIADA");
+        registrarParticipantesTx(txId, participantes);
 
-        Map<String, Boolean> preparadas = new LinkedHashMap<>();
         boolean falhou = false;
+        boolean escrowPreparado = false;
         String motivo = "sem vaga";
 
-        // 1. FASE PREPARE (Reserva temporária dos assentos nas empresas participantes)
-        for (Map.Entry<String, List<Trecho>> entrada : trechosPorEmpresa.entrySet()) {
-            String empresaPeer = entrada.getKey();
-            List<Trecho> trechosEmpresa = entrada.getValue();
-            boolean ok;
-            if (empresaPeer.equals(empresaId)) {
-                ok = reservaService.prepararTx(txId, passageiro.getLogin(), trechosEmpresa, 10_000L);
-            } else {
-                String urlBase = peers.get(empresaPeer);
-                if (urlBase == null) {
-                    falhou = true;
-                    motivo = "peer ausente: " + empresaPeer;
-                    break;
-                }
-                List<TrechoRef> refs = trechosEmpresa.stream().map(TrechoRef::de).toList();
-                ok = clienteConsorcio.prepararTx(urlBase, txId, passageiro.getLogin(), refs, 10_000L);
-            }
-            preparadas.put(empresaPeer, ok);
-            if (!ok) {
-                falhou = true;
-                motivo = "prepare recusado por " + empresaPeer;
-                break;
-            }
-        }
-
-        // 2. BLOQUEIO FINANCEIRO NA BLOCKCHAIN (ESCROW_LOCK)
-        // Executado somente se todos os assentos foram reservados com sucesso no PREPARE
-        if (!falhou) {
-            Map<String, Double> divisaoMotoristas = new HashMap<>();
-            for (Trecho t : trechosOrdenados) {
-                String chaveMot = carteirasMotoristas.get(t.getTrechoId());
-                if (chaveMot == null) {
-                    chaveMot = getChavePublicaUsuario(t.getMotorista());
-                }
-                if (chaveMot != null) {
-                    divisaoMotoristas.put(chaveMot, divisaoMotoristas.getOrDefault(chaveMot, 0.0) + t.getPreco());
-                }
-            }
-
-            if (!divisaoMotoristas.isEmpty()) {
-                blockchain.Transacao txLock = new blockchain.Transacao(
-                        blockchain.TipoTransacao.ESCROW_LOCK,
-                        passageiro.getChavePublica(),
-                        divisaoMotoristas,
-                        txId, // Usa o próprio txId como idItinerario
-                        null,
-                        "Bloqueio de reserva do itinerário " + txId
-                );
-                txLock.assinarTransacao(crypto.CriptoUtil.stringParaChavePrivada(passageiro.getChavePrivada()));
-
-                if (!consensoService.proporEConfirmarTransacao(txLock)) {
-                    falhou = true;
-                    motivo = "saldo insuficiente ou consenso financeiro recusado";
-                }
-            }
-        }
-
-        // 3. ROLLBACK (Se falhou vaga OU se falhou saldo/consenso, desfaz todos os PREPAREs)
-        if (falhou) {
-            if (wal != null) {
-                wal.adicionar(Evento.txAbort(txId, motivo));
-            }
-            registrarEstadoTransacao(txId, "ABORT");
-            for (Map.Entry<String, Boolean> entrada : preparadas.entrySet()) {
-                if (!Boolean.TRUE.equals(entrada.getValue())) {
-                    continue;
-                }
+        try {
+            // 1. FASE PREPARE (Reserva temporária dos assentos nas empresas participantes)
+            for (Map.Entry<String, List<Trecho>> entrada : trechosPorEmpresa.entrySet()) {
                 String empresaPeer = entrada.getKey();
+                List<Trecho> trechosEmpresa = entrada.getValue();
+                boolean ok;
                 if (empresaPeer.equals(empresaId)) {
-                    reservaService.abortarTx(txId);
+                    ok = prepararTxLocal(txId, passageiro.getLogin(), trechosEmpresa, 10_000L);
                 } else {
                     String urlBase = peers.get(empresaPeer);
-                    if (urlBase != null) {
-                        boolean abortou = clienteConsorcio.abortarTx(urlBase, txId);
-                        if (!abortou) {
-                            agendarRetryTx(txId, "ABORT", new ArrayList<>(trechosPorEmpresa.keySet()));
-                        }
+                    if (urlBase == null) {
+                        falhou = true;
+                        motivo = "peer ausente: " + empresaPeer;
+                        break;
+                    }
+                    List<TrechoRef> refs = trechosEmpresa.stream().map(TrechoRef::de).toList();
+                    ok = clienteConsorcio.prepararTx(urlBase, txId, passageiro.getLogin(), refs, 10_000L);
+                }
+                if (!ok) {
+                    falhou = true;
+                    motivo = "prepare recusado por " + empresaPeer;
+                    break;
+                }
+            }
+
+            // 2. PREPARE financeiro: reserva saldo até o consenso decidir o lock ou o abort.
+            if (!falhou) {
+                Map<String, Double> divisaoMotoristas = new HashMap<>();
+                for (Trecho t : trechosOrdenados) {
+                    String chaveMot = carteirasMotoristas.get(t.getTrechoId());
+                    if (chaveMot == null) {
+                        chaveMot = getChavePublicaUsuario(t.getMotorista());
+                    }
+                    if (chaveMot != null) {
+                        divisaoMotoristas.put(chaveMot, divisaoMotoristas.getOrDefault(chaveMot, 0.0) + t.getPreco());
+                    }
+                }
+
+                if (divisaoMotoristas.isEmpty()) {
+                    falhou = true;
+                    motivo = "não foi possível identificar as carteiras dos motoristas";
+                } else if (!blockchain.getValidarEstado().prepararEscrow(
+                        txId, passageiro.getChavePublica(), divisaoMotoristas)) {
+                    falhou = true;
+                    motivo = "saldo insuficiente ou escrow não pôde ser preparado";
+                } else {
+                    escrowPreparado = true;
+                    Transacao txLock = new Transacao(
+                            TipoTransacao.ESCROW_LOCK,
+                            passageiro.getChavePublica(),
+                            divisaoMotoristas,
+                            txId,
+                            null,
+                            "Bloqueio de reserva do itinerário " + txId
+                    );
+                    txLock.setInicioViagemEm(timestampPartida);
+                    txLock.assinarTransacao(crypto.CriptoUtil.stringParaChavePrivada(passageiro.getChavePrivada()));
+
+                    if (!consensoService.proporEConfirmarTransacao(txLock)) {
+                        falhou = true;
+                        motivo = "saldo insuficiente ou consenso financeiro recusado";
                     }
                 }
             }
+        } catch (RuntimeException e) {
+            if (blockchain.getValidarEstado().getEscrowAtivo(txId) != null) {
+                if (!"COMMIT".equalsIgnoreCase(decisoesTx.get(txId))) {
+                    if (wal != null) {
+                        wal.adicionar(Evento.txCommit(txId));
+                    }
+                    registrarDecisaoTx(txId, "COMMIT");
+                    registrarEstadoTransacao(txId, "COMMIT");
+                }
+                System.err.println("[2PC] Erro após confirmação do escrow " + txId
+                        + "; preservando commit: " + e.getMessage());
+                if (!enviarDecisaoTx(txId, "COMMIT")) {
+                    agendarRetryTx(txId, "COMMIT", participantes);
+                }
+                return txId;
+            }
+            if (escrowPreparado) {
+                blockchain.getValidarEstado().abortarEscrowPreparado(txId);
+            }
+            System.err.println("[2PC] Falha durante prepare da transação " + txId + ": " + e.getMessage());
+            executarRollbackDistribuido(txId, "ERRO_PREPARE");
+            return null;
+        }
+
+        // O lock confirmado na blockchain é a decisão COMMIT durável do 2PC.
+        // Antes dele, qualquer falha libera o saldo reservado e aborta os assentos.
+        if (falhou) {
+            executarRollbackDistribuido(txId, motivo);
             return null;
         }
 
@@ -437,28 +515,28 @@ public String reservarViagem(String token, Itinerario itinerario) {
         if (wal != null) {
             wal.adicionar(Evento.txCommit(txId));
         }
+        registrarDecisaoTx(txId, "COMMIT");
         registrarEstadoTransacao(txId, "COMMIT");
 
-        for (Map.Entry<String, List<Trecho>> entrada : trechosPorEmpresa.entrySet()) {
-            String empresaPeer = entrada.getKey();
-            if (empresaPeer.equals(empresaId)) {
-                if (reservaService.confirmarTx(txId) == null) {
-                    agendarRetryTx(txId, "COMMIT", new ArrayList<>(trechosPorEmpresa.keySet()));
-                }
-                continue;
-            }
-            String urlBase = peers.get(empresaPeer);
-            if (urlBase == null) {
-                continue;
-            }
-            boolean confirmado = clienteConsorcio.confirmarTx(urlBase, txId);
-            if (!confirmado) {
-                agendarRetryTx(txId, "COMMIT", new ArrayList<>(trechosPorEmpresa.keySet()));
-                registrarEstadoTransacao(txId, "RETRY");
-            }
+        if (!enviarDecisaoTx(txId, "COMMIT")) {
+            agendarRetryTx(txId, "COMMIT", participantes);
         }
 
         return txId;
+    }
+
+    private Long calcularTimestampPartida(Itinerario itinerario) {
+        try {
+            Trecho primeiroTrecho = itinerario.getTrechos().get(0);
+            if (primeiroTrecho.getData() == null || primeiroTrecho.getHora() == null) {
+                return null;
+            }
+            LocalDate data = LocalDate.parse(primeiroTrecho.getData());
+            LocalTime hora = LocalTime.parse(primeiroTrecho.getHora());
+            return LocalDateTime.of(data, hora).atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+        } catch (DateTimeParseException e) {
+            return null;
+        }
     }
 
     public boolean cancelarReserva(String token, String idReserva) {
@@ -488,9 +566,240 @@ public String reservarViagem(String token, Itinerario itinerario) {
                     continue;
                 }
                 ok = clienteConsorcio.cancelarReserva(urlBase, passageiro.getLogin(), idRemota) && ok;
+            } else if (idReserva.indexOf('|') < 0) {
+                ok = reservaService.cancelarReserva(item, passageiro.getLogin()) && ok;
             }
         }
         return ok;
+    }
+
+    public boolean prepararCancelamentoLocal(String cancelamentoId, String login, String idReserva) {
+        return reservaService.prepararCancelamento(cancelamentoId, idReserva, login);
+    }
+
+    public boolean confirmarCancelamentoLocal(String cancelamentoId, String login, String idReserva) {
+        consensoService.sincronizarComRede();
+        if (!blockchain.getValidarEstado().isItinerarioCancelado(idReserva)) {
+            return false;
+        }
+        return reservaService.confirmarCancelamento(cancelamentoId, idReserva, login);
+    }
+
+    public boolean abortarCancelamentoLocal(String cancelamentoId) {
+        return reservaService.abortarCancelamento(cancelamentoId);
+    }
+
+    public synchronized boolean cancelarViagem(String token, String idReserva) {
+        Usuario passageiro = userService.validarSessao(token);
+        if (passageiro == null || idReserva == null || idReserva.isBlank()) {
+            return false;
+        }
+        ValidarEstado validacao = blockchain.getValidarEstado();
+        ValidarEstado.EscrowRegistro escrow = validacao.getEscrowAtivo(idReserva);
+        if (escrow == null) {
+            if (validacao.isItinerarioCancelado(idReserva)) {
+                processarRetentativasCancelamento();
+                return true;
+            }
+            if (validacao.isItinerarioFinalizado(idReserva)) {
+                return false;
+            }
+            return cancelarReserva(token, idReserva);
+        }
+        if (!escrow.passageiro.equals(passageiro.getChavePublica())) {
+            return false;
+        }
+
+        List<String> participantes = new ArrayList<>(
+                transacoesParticipantes.getOrDefault(idReserva, Collections.singletonList(empresaId)));
+        String cancelamentoId = UUID.randomUUID().toString();
+        agendarRetryCancelamento(cancelamentoId, idReserva, passageiro.getLogin(),
+                participantes, System.currentTimeMillis() + 60_000L, 0, "AGUARDANDO_DECISAO");
+
+        for (String participante : participantes) {
+            boolean ok;
+            if (empresaId.equals(participante)) {
+                ok = prepararCancelamentoLocal(cancelamentoId, passageiro.getLogin(), idReserva);
+            } else {
+                String urlBase = peers.get(participante);
+                ok = urlBase != null && clienteConsorcio.prepararCancelamento(
+                        urlBase, cancelamentoId, passageiro.getLogin(), idReserva);
+            }
+            if (!ok) {
+                boolean abortado = abortarCancelamentosPreparados(cancelamentoId, participantes);
+                if (abortado) {
+                    concluirRetryCancelamento(cancelamentoId);
+                } else {
+                    agendarRetryCancelamento(cancelamentoId, idReserva, passageiro.getLogin(),
+                            participantes, System.currentTimeMillis(), 0, "ABORT");
+                }
+                return false;
+            }
+        }
+
+        Transacao txCancel = new Transacao(
+                TipoTransacao.CANCELAMENTO,
+                passageiro.getChavePublica(),
+                new HashMap<>(),
+                idReserva,
+                null,
+                "Cancelamento de reserva"
+        );
+        boolean tardio = txCancel.getTimestamp() >= escrow.timestampViagem;
+        txCancel.getDestinatarios().putAll(
+                construirRateioCancelamento(escrow, passageiro.getChavePublica(), tardio));
+        txCancel.assinarTransacao(CriptoUtil.stringParaChavePrivada(passageiro.getChavePrivada()));
+        if (!consensoService.proporEConfirmarTransacao(txCancel)) {
+            if (blockchain.getValidarEstado().isItinerarioCancelado(idReserva)) {
+                agendarRetryCancelamento(cancelamentoId, idReserva, passageiro.getLogin(),
+                        participantes, System.currentTimeMillis(), 0, "COMMIT");
+            } else if (abortarCancelamentosPreparados(cancelamentoId, participantes)) {
+                concluirRetryCancelamento(cancelamentoId);
+            } else {
+                agendarRetryCancelamento(cancelamentoId, idReserva, passageiro.getLogin(),
+                        participantes, System.currentTimeMillis(), 0, "ABORT");
+            }
+            return false;
+        }
+
+        agendarRetryCancelamento(cancelamentoId, idReserva, passageiro.getLogin(),
+                participantes, System.currentTimeMillis(), 0, "COMMIT");
+        processarRetentativasCancelamento();
+        return true;
+    }
+
+    private Map<String, Double> construirRateioCancelamento(
+            ValidarEstado.EscrowRegistro escrow, String passageiro, boolean tardio) {
+        Map<String, Double> rateio = new HashMap<>();
+        if (!tardio) {
+            rateio.put(passageiro, escrow.valorTotal);
+            return rateio;
+        }
+        rateio.put(passageiro, escrow.valorTotal * 0.70);
+        escrow.divisaoMotoristas.forEach((motorista, valor) ->
+                rateio.merge(motorista, valor * 0.30, Double::sum));
+        return rateio;
+    }
+
+    private boolean abortarCancelamentosPreparados(String cancelamentoId, List<String> participantes) {
+        boolean ok = true;
+        for (String participante : participantes) {
+            if (empresaId.equals(participante)) {
+                ok = abortarCancelamentoLocal(cancelamentoId) && ok;
+            } else {
+                String urlBase = peers.get(participante);
+                boolean abortado = urlBase != null
+                        && clienteConsorcio.abortarCancelamento(urlBase, cancelamentoId);
+                if (!abortado) System.err.println("[CANCELAMENTO] Falha ao abortar prepare em " + participante);
+                ok = abortado && ok;
+            }
+        }
+        return ok;
+    }
+
+    private static final class RetryCancelamento {
+        private final String cancelamentoId;
+        private final String idReserva;
+        private final String login;
+        private final List<String> participantes;
+        private final long proximaTentativaEm;
+        private final int tentativas;
+        private final String decisao;
+
+        private RetryCancelamento(String cancelamentoId, String idReserva, String login,
+                                  List<String> participantes, long proximaTentativaEm,
+                                  int tentativas, String decisao) {
+            this.cancelamentoId = cancelamentoId;
+            this.idReserva = idReserva;
+            this.login = login;
+            this.participantes = new ArrayList<>(participantes);
+            this.proximaTentativaEm = proximaTentativaEm;
+            this.tentativas = tentativas;
+            this.decisao = decisao;
+        }
+    }
+
+    private void agendarRetryCancelamento(String cancelamentoId, String idReserva, String login,
+                                          List<String> participantes, long proximaTentativaEm,
+                                          int tentativas, String decisao) {
+        RetryCancelamento retry = new RetryCancelamento(cancelamentoId, idReserva, login,
+                participantes, proximaTentativaEm, tentativas, decisao);
+        filaRetentativasCancelamento.put(cancelamentoId, retry);
+        if (wal != null) {
+            wal.adicionar(Evento.cancelamentoRetryScheduled(
+                    cancelamentoId, idReserva, login, participantes,
+                    proximaTentativaEm, tentativas, decisao));
+        }
+    }
+
+    private void registrarRetryCancelamento(Evento evento) {
+        if (evento == null || evento.cancelamentoId == null || evento.idReservaCancelamento == null
+                || evento.login == null || evento.participantes == null || evento.proximaTentativaEm == null) {
+            return;
+        }
+        filaRetentativasCancelamento.put(evento.cancelamentoId, new RetryCancelamento(
+                evento.cancelamentoId, evento.idReservaCancelamento, evento.login, evento.participantes,
+                evento.proximaTentativaEm, evento.tentativasRetry,
+                evento.motivo == null ? "AGUARDANDO_DECISAO" : evento.motivo));
+    }
+
+    private void concluirRetryCancelamento(String cancelamentoId) {
+        filaRetentativasCancelamento.remove(cancelamentoId);
+        if (wal != null) {
+            wal.adicionar(Evento.cancelamentoRetryConcluida(cancelamentoId));
+        }
+    }
+
+    private void processarRetentativasCancelamento() {
+        if (consensoService == null || blockchain == null) {
+            return;
+        }
+        for (RetryCancelamento retry : new ArrayList<>(filaRetentativasCancelamento.values())) {
+            if (retry.proximaTentativaEm > System.currentTimeMillis()) {
+                continue;
+            }
+            consensoService.sincronizarComRede();
+            String decisao = retry.decisao;
+            if ("AGUARDANDO_DECISAO".equals(decisao)) {
+                if (blockchain.getValidarEstado().isItinerarioCancelado(retry.idReserva)) {
+                    decisao = "COMMIT";
+                } else if (blockchain.getValidarEstado().getEscrowAtivo(retry.idReserva) != null) {
+                    decisao = "ABORT";
+                } else {
+                    reagendarRetryCancelamento(retry, decisao);
+                    continue;
+                }
+            }
+
+            boolean ok = true;
+            for (String participante : retry.participantes) {
+                boolean participanteOk;
+                if (empresaId.equals(participante)) {
+                    participanteOk = "COMMIT".equals(decisao)
+                            ? confirmarCancelamentoLocal(retry.cancelamentoId, retry.login, retry.idReserva)
+                            : abortarCancelamentoLocal(retry.cancelamentoId);
+                } else {
+                    String urlBase = peers.get(participante);
+                    participanteOk = urlBase != null && ("COMMIT".equals(decisao)
+                            ? clienteConsorcio.confirmarCancelamento(
+                                    urlBase, retry.cancelamentoId, retry.login, retry.idReserva)
+                            : clienteConsorcio.abortarCancelamento(urlBase, retry.cancelamentoId));
+                }
+                ok = participanteOk && ok;
+            }
+            if (ok) {
+                concluirRetryCancelamento(retry.cancelamentoId);
+            } else {
+                reagendarRetryCancelamento(retry, decisao);
+            }
+        }
+    }
+
+    private void reagendarRetryCancelamento(RetryCancelamento retry, String decisao) {
+        long proximaTentativa = System.currentTimeMillis()
+                + Math.min(30_000L, 5_000L * (retry.tentativas + 1));
+        agendarRetryCancelamento(retry.cancelamentoId, retry.idReserva, retry.login,
+                retry.participantes, proximaTentativa, retry.tentativas + 1, decisao);
     }
 
     public List<Reserva> listarReservas(String token) {
@@ -586,16 +895,45 @@ public String reservarViagem(String token, Itinerario itinerario) {
         return true;
     }
 
-    public boolean prepararTxLocal(String txId, String login, List<Trecho> trechos, long ttlMillis) {
+    private void recuperarPreparacaoTx(Evento evento) {
+        if (evento.login == null || evento.login.isBlank()
+                || evento.trechosTx == null || evento.trechosTx.isEmpty()) {
+            return;
+        }
+        List<Trecho> trechos = new ArrayList<>();
+        for (String trechoId : evento.trechosTx) {
+            Trecho trecho = caronaService.buscarTrechoPorId(trechoId);
+            if (trecho == null) {
+                System.err.println("[RECUPERACAO] Trecho preparado não encontrado: " + trechoId);
+                return;
+            }
+            trechos.add(trecho);
+        }
+        long ttlRestante = evento.expiraEm == null
+                ? 1L
+                : Math.max(1L, evento.expiraEm - System.currentTimeMillis());
+        if (!reservaService.prepararTx(evento.txId, evento.login, trechos, ttlRestante)) {
+            System.err.println("[RECUPERACAO] Não foi possível restaurar o prepare da transação " + evento.txId);
+        }
+    }
+
+    public synchronized boolean prepararTxLocal(String txId, String login, List<Trecho> trechos, long ttlMillis) {
         if (txId == null || txId.isBlank() || trechos == null || trechos.isEmpty()) {
             return false;
         }
+        String decisao = decisoesTx.get(txId);
+        if ("ABORT".equalsIgnoreCase(decisao) || "COMMIT".equalsIgnoreCase(decisao)) {
+            return "COMMIT".equalsIgnoreCase(decisao);
+        }
         String estadoAtual = getStatusTxLocal(txId);
-        if ("PREPARADA".equalsIgnoreCase(estadoAtual) || "COMMIT".equalsIgnoreCase(estadoAtual) || "ABORT".equalsIgnoreCase(estadoAtual)) {
+        if ("PREPARADA".equalsIgnoreCase(estadoAtual) || "COMMIT".equalsIgnoreCase(estadoAtual)) {
             return true;
         }
+        if ("ABORT".equalsIgnoreCase(estadoAtual) || "ABORT_CONFIRMADO".equalsIgnoreCase(estadoAtual)) {
+            return false;
+        }
         if (wal != null) {
-            wal.adicionar(Evento.txPreparada(txId, empresaId,
+            wal.adicionar(Evento.txPreparada(txId, empresaId, login,
                     trechos.stream().map(Trecho::getTrechoId).toList(), System.currentTimeMillis() + ttlMillis));
         }
         registrarEstadoTransacao(txId, "PREPARADA");
@@ -609,35 +947,48 @@ public String reservarViagem(String token, Itinerario itinerario) {
         return ok;
     }
 
-    public boolean confirmarTxLocal(String txId) {
+    public synchronized boolean confirmarTxLocal(String txId) {
         if (txId == null || txId.isBlank()) {
+            return false;
+        }
+        if ("ABORT".equalsIgnoreCase(decisoesTx.get(txId))) {
             return false;
         }
         String estadoAtual = getStatusTxLocal(txId);
-        if ("COMMIT".equalsIgnoreCase(estadoAtual) || "COMMIT_CONFIRMADO".equalsIgnoreCase(estadoAtual)) {
-            return true;
-        }
-        if (wal != null) {
-            wal.adicionar(Evento.txCommit(txId));
-        }
-        registrarEstadoTransacao(txId, "COMMIT");
-        if (reservaService.confirmarTx(txId) == null) {
+        if ("ABORT".equalsIgnoreCase(estadoAtual) || "ABORT_CONFIRMADO".equalsIgnoreCase(estadoAtual)) {
             return false;
         }
-        return true;
+        if (!"COMMIT".equalsIgnoreCase(decisoesTx.get(txId))) {
+            if (wal != null) {
+                wal.adicionar(Evento.txCommit(txId));
+            }
+            registrarDecisaoTx(txId, "COMMIT");
+            registrarEstadoTransacao(txId, "COMMIT");
+        }
+        return reservaService.confirmarTx(txId);
     }
 
-    public boolean abortarTxLocal(String txId, String motivo) {
+    public synchronized boolean abortarTxLocal(String txId, String motivo) {
         if (txId == null || txId.isBlank()) {
             return false;
+        }
+        if ("COMMIT".equalsIgnoreCase(decisoesTx.get(txId))) {
+            return false;
+        }
+        if ("ABORT".equalsIgnoreCase(decisoesTx.get(txId))) {
+            return reservaService.abortarTx(txId);
         }
         String estadoAtual = getStatusTxLocal(txId);
         if ("ABORT".equalsIgnoreCase(estadoAtual) || "ABORT_CONFIRMADO".equalsIgnoreCase(estadoAtual)) {
             return true;
         }
+        if ("COMMIT".equalsIgnoreCase(estadoAtual) || "COMMIT_CONFIRMADO".equalsIgnoreCase(estadoAtual)) {
+            return false;
+        }
         if (wal != null) {
             wal.adicionar(Evento.txAbort(txId, motivo == null ? "ABORT_LOCAL" : motivo));
         }
+        registrarDecisaoTx(txId, "ABORT");
         registrarEstadoTransacao(txId, "ABORT");
         boolean ok = reservaService.abortarTx(txId);
         return ok;
@@ -668,6 +1019,47 @@ public String reservarViagem(String token, Itinerario itinerario) {
         transacoesParticipantes.put(txId, new ArrayList<>(participantes));
     }
 
+    private void registrarDecisaoTx(String txId, String decisao) {
+        if (txId == null || txId.isBlank() || decisao == null || decisao.isBlank()) {
+            return;
+        }
+        decisoesTx.put(txId, decisao);
+    }
+
+    private void registrarRetryTx(Evento evento) {
+        if (evento == null || evento.txId == null || evento.motivo == null
+                || evento.proximaTentativaEm == null) {
+            return;
+        }
+        List<String> participantes = evento.participantes == null
+                ? Collections.emptyList()
+                : evento.participantes;
+        if (!participantes.isEmpty()) {
+            registrarParticipantesTx(evento.txId, participantes);
+        }
+        registrarDecisaoTx(evento.txId, evento.motivo);
+        filaRetentativas.put(evento.txId, new RetryTx(
+                evento.txId, evento.motivo, participantes,
+                evento.proximaTentativaEm, evento.tentativasRetry));
+    }
+
+    private void executarRollbackDistribuido(String txId, String motivo) {
+        if ("COMMIT".equalsIgnoreCase(decisoesTx.get(txId))) {
+            return;
+        }
+        if (!"ABORT".equalsIgnoreCase(decisoesTx.get(txId))) {
+            if (wal != null) {
+                wal.adicionar(Evento.txAbort(txId, motivo));
+            }
+            registrarDecisaoTx(txId, "ABORT");
+            registrarEstadoTransacao(txId, "ABORT");
+        }
+        reservaService.abortarTx(txId);
+        if (!enviarDecisaoTx(txId, "ABORT")) {
+            agendarRetryTx(txId, "ABORT", transacoesParticipantes.getOrDefault(txId, Collections.emptyList()));
+        }
+    }
+
     private static final class RetryTx {
         private final String txId;
         private final String decisao;
@@ -692,11 +1084,17 @@ public String reservarViagem(String token, Itinerario itinerario) {
         if (participantesValidos == null || participantesValidos.isEmpty()) {
             return;
         }
+        String decisaoRegistrada = decisoesTx.get(txId);
+        if (decisaoRegistrada != null && !decisaoRegistrada.equalsIgnoreCase(decisao)) {
+            return;
+        }
+        registrarDecisaoTx(txId, decisao);
         RetryTx retry = new RetryTx(txId, decisao, participantesValidos, System.currentTimeMillis() + 5_000L, 0);
         filaRetentativas.put(txId, retry);
         registrarEstadoTransacao(txId, "RETRY");
         if (wal != null) {
-            wal.adicionar(Evento.txRetryScheduled(txId, retry.proximaTentativaEm, decisao));
+            wal.adicionar(Evento.txRetryScheduled(
+                    txId, retry.proximaTentativaEm, decisao, retry.participantes, retry.tentativas));
         }
     }
 
@@ -711,31 +1109,39 @@ public String reservarViagem(String token, Itinerario itinerario) {
         boolean ok = true;
         for (String empresa : participantes) {
             if (empresa == null || empresa.isBlank()) {
+                ok = false;
                 continue;
             }
             if (empresaId.equals(empresa)) {
-                ok = "COMMIT".equalsIgnoreCase(decisao)
+                boolean participanteOk = "COMMIT".equalsIgnoreCase(decisao)
                         ? (confirmarTxLocal(txId) || "COMMIT".equalsIgnoreCase(getStatusTxLocal(txId)))
                         : (abortarTxLocal(txId, "RECUPERACAO") || "ABORT".equalsIgnoreCase(getStatusTxLocal(txId)));
+                ok = participanteOk && ok;
             } else {
                 String urlBase = peers.get(empresa);
                 if (urlBase == null) {
+                    ok = false;
                     continue;
                 }
+                boolean participanteOk;
                 if ("COMMIT".equalsIgnoreCase(decisao)) {
-                    ok = clienteConsorcio.confirmarTx(urlBase, txId) && ok;
+                    participanteOk = clienteConsorcio.confirmarTx(urlBase, txId);
                 } else {
-                    ok = clienteConsorcio.abortarTx(urlBase, txId) && ok;
+                    participanteOk = clienteConsorcio.abortarTx(urlBase, txId);
                 }
-            }
-            if (!ok) {
-                break;
+                ok = participanteOk && ok;
             }
         }
         if (ok && "COMMIT".equalsIgnoreCase(decisao)) {
-            registrarEstadoTransacao(txId, "COMMIT");
-        } else if (ok) {
-            registrarEstadoTransacao(txId, "ABORT");
+            if (wal != null) {
+                wal.adicionar(Evento.txCommitConfirmado(txId, empresaId));
+            }
+            registrarEstadoTransacao(txId, "COMMIT_CONFIRMADO");
+        } else if (ok && "ABORT".equalsIgnoreCase(decisao)) {
+            if (wal != null) {
+                wal.adicionar(Evento.txAbortConfirmado(txId, empresaId));
+            }
+            registrarEstadoTransacao(txId, "ABORT_CONFIRMADO");
         }
         return ok;
     }
@@ -753,24 +1159,26 @@ public String reservarViagem(String token, Itinerario itinerario) {
                 continue;
             }
             long novaTentativa = agora + Math.min(30_000L, 5_000L * (retry.tentativas + 1));
-            filaRetentativas.put(retry.txId, new RetryTx(retry.txId, retry.decisao, retry.participantes, novaTentativa, retry.tentativas + 1));
+            RetryTx proxima = new RetryTx(
+                    retry.txId, retry.decisao, retry.participantes, novaTentativa, retry.tentativas + 1);
+            filaRetentativas.put(retry.txId, proxima);
             if (wal != null) {
-                wal.adicionar(Evento.txRetryScheduled(retry.txId, novaTentativa, retry.decisao));
+                wal.adicionar(Evento.txRetryScheduled(
+                        retry.txId, novaTentativa, retry.decisao, retry.participantes, proxima.tentativas));
             }
         }
 
         for (String txId : reservaService.listarTxsExpiradas()) {
             String estado = getStatusTxLocal(txId);
             if ("PREPARADA".equalsIgnoreCase(estado)) {
-                registrarEstadoTransacao(txId, "ABORT");
-                if (wal != null) {
-                    wal.adicionar(Evento.txAbort(txId, "TTL_EXPIRADO"));
+                consensoService.sincronizarComRede();
+                if (blockchain.getValidarEstado().getEscrowAtivo(txId) != null) {
+                    if (!confirmarTxLocal(txId)) {
+                        agendarRetryTx(txId, "COMMIT", transacoesParticipantes.get(txId));
+                    }
+                    continue;
                 }
-                boolean liberou = reservaService.abortarTx(txId);
-                if (!liberou) {
-                    reservaService.expirarHold(txId);
-                }
-                enviarDecisaoTx(txId, "ABORT");
+                executarRollbackDistribuido(txId, "TTL_EXPIRADO");
             }
         }
     }
@@ -780,14 +1188,32 @@ public String reservarViagem(String token, Itinerario itinerario) {
             String txId = entrada.getKey();
             String estado = entrada.getValue();
             List<String> participantes = transacoesParticipantes.getOrDefault(txId, Collections.emptyList());
-            if ("INICIADA".equalsIgnoreCase(estado)) {
-                if (wal != null) {
-                    wal.adicionar(Evento.txAbort(txId, "RECUPERACAO_INICIADA_SEM_DECISAO"));
+            if (blockchain.getValidarEstado().getEscrowAtivo(txId) != null) {
+                if (!"COMMIT".equalsIgnoreCase(decisoesTx.get(txId))) {
+                    if (wal != null) {
+                        wal.adicionar(Evento.txCommit(txId));
+                    }
+                    registrarDecisaoTx(txId, "COMMIT");
+                    registrarEstadoTransacao(txId, "COMMIT");
+                    reservaService.aplicarConfirmacaoTx(txId);
                 }
-                registrarEstadoTransacao(txId, "ABORT");
-                enviarDecisaoTx(txId, "ABORT");
-            } else if ("COMMIT".equalsIgnoreCase(estado) && !participantes.isEmpty()) {
+                if (!participantes.isEmpty()
+                        && !"COMMIT_CONFIRMADO".equalsIgnoreCase(estado)) {
+                    agendarRetryTx(txId, "COMMIT", participantes);
+                }
+                continue;
+            }
+            String decisao = decisoesTx.get(txId);
+            if ("INICIADA".equalsIgnoreCase(estado) && decisao == null) {
+                executarRollbackDistribuido(txId, "RECUPERACAO_INICIADA_SEM_DECISAO");
+            } else if ("COMMIT".equalsIgnoreCase(decisao)
+                    && !"COMMIT_CONFIRMADO".equalsIgnoreCase(estado)
+                    && !participantes.isEmpty()) {
                 agendarRetryTx(txId, "COMMIT", participantes);
+            } else if ("ABORT".equalsIgnoreCase(decisao)
+                    && !"ABORT_CONFIRMADO".equalsIgnoreCase(estado)
+                    && !participantes.isEmpty()) {
+                agendarRetryTx(txId, "ABORT", participantes);
             }
         }
     }
@@ -883,8 +1309,12 @@ public String reservarViagem(String token, Itinerario itinerario) {
         return consensoService.avaliarPropostaDePeer(candidato);
     }
 
+    public VotoBloco votarPropostaDeBloco(Bloco candidato) {
+        return consensoService.votarPropostaDePeer(candidato);
+    }
+
     public boolean receberCommitDeBloco(Bloco confirmado) {
-        return consensoService.receberCommitDeBloco(confirmado);
+        return consensoService.receberCommitDePeer(confirmado);
     }
 
     public boolean isCadeiaLocalValida() {
@@ -908,22 +1338,40 @@ public String reservarViagem(String token, Itinerario itinerario) {
     public boolean depositarCreditos(String token, double valor) {
         Usuario u = userService.validarSessao(token);
         if (u == null || valor <= 0) return false;
-        Map<String, Double> dest = Map.of(u.getChavePublica(), valor);
-        blockchain.Transacao tx = new blockchain.Transacao(
-                blockchain.TipoTransacao.DEPOSITO, u.getChavePublica(), dest, null, null, "Depósito de tokens"
+        return emitirCreditos(u, valor, "Depósito autorizado pelo consórcio");
+    }
+
+    private boolean emitirCreditosInicial(Usuario usuario, double valor) {
+        if (usuario == null || valor <= 0) return false;
+        return emitirCreditos(usuario, valor, "Crédito inicial ao cadastrar");
+    }
+
+    private boolean emitirCreditos(Usuario usuario, double valor, String descricao) {
+        java.security.PublicKey chaveEmpresa =
+                chavesEmpresasConsorcio.get(empresaId);
+        if (chaveEmpresa == null) return false;
+
+        Transacao tx = new Transacao(
+                TipoTransacao.DEPOSITO,
+                CriptoUtil.chaveParaString(chaveEmpresa),
+                Map.of(usuario.getChavePublica(), valor),
+                null,
+                null,
+                descricao
         );
-        tx.assinarTransacao(crypto.CriptoUtil.stringParaChavePrivada(u.getChavePrivada()));
+        tx.assinarTransacao(chavePrivadaEmpresa);
         return consensoService.proporEConfirmarTransacao(tx);
     }
 
     public boolean concluirViagem(String token, String idItinerario) {
         Usuario solicitante = userService.validarSessao(token);
         if (solicitante == null) return false;
-        blockchain.ValidadorEstado.EscrowRegistro escrow = blockchain.getValidadorEstado().getEscrowAtivo(idItinerario);
+        ValidarEstado.EscrowRegistro escrow =
+                blockchain.getValidarEstado().getEscrowAtivo(idItinerario);
         if (escrow == null) return false;
 
-        blockchain.Transacao txRelease = new blockchain.Transacao(
-                blockchain.TipoTransacao.ESCROW_RELEASE,
+        Transacao txRelease = new Transacao(
+                TipoTransacao.ESCROW_RELEASE,
                 solicitante.getChavePublica(),
                 escrow.divisaoMotoristas,
                 idItinerario,
@@ -934,38 +1382,15 @@ public String reservarViagem(String token, Itinerario itinerario) {
         return consensoService.proporEConfirmarTransacao(txRelease);
     }
 
-    public boolean cancelarComEstornoLedger(String token, String idItinerario, boolean tardio) {
-        Usuario passageiro = userService.validarSessao(token);
-        if (passageiro == null) return false;
-        blockchain.ValidadorEstado.EscrowRegistro escrow = blockchain.getValidadorEstado().getEscrowAtivo(idItinerario);
-        if (escrow == null) return true; // Sem escrow financeiro pendente
-
-        Map<String, Double> rateio = new HashMap<>();
-        if (!tardio) {
-            rateio.put(passageiro.getChavePublica(), escrow.valorTotal);
-        } else {
-            rateio.put(passageiro.getChavePublica(), escrow.valorTotal * 0.70);
-            escrow.divisaoMotoristas.forEach((motKey, val) ->
-                    rateio.put(motKey, rateio.getOrDefault(motKey, 0.0) + (val * 0.30))
-            );
-        }
-        blockchain.Transacao txCancel = new blockchain.Transacao(
-                blockchain.TipoTransacao.CANCELAMENTO,
-                passageiro.getChavePublica(),
-                rateio,
-                idItinerario,
-                null,
-                tardio ? "Cancelamento tardio (70% estorno / 30% retenção)" : "Cancelamento no prazo (100% estorno)"
-        );
-        txCancel.assinarTransacao(crypto.CriptoUtil.stringParaChavePrivada(passageiro.getChavePrivada()));
-        return consensoService.proporEConfirmarTransacao(txCancel);
+    public boolean cancelarComEstornoLedger(String token, String idItinerario, boolean ignorado) {
+        return cancelarViagem(token, idItinerario);
     }
 
     public boolean registrarAvaliacao(String token, String chavePublicaAvaliado, String idItinerario, int nota, String comentario) {
         Usuario autor = userService.validarSessao(token);
         if (autor == null) return false;
-        blockchain.Transacao tx = new blockchain.Transacao(
-                blockchain.TipoTransacao.AVALIACAO,
+        Transacao tx = new Transacao(
+                TipoTransacao.AVALIACAO,
                 autor.getChavePublica(),
                 Map.of(chavePublicaAvaliado, 0.0),
                 idItinerario,
@@ -979,8 +1404,8 @@ public String reservarViagem(String token, Itinerario itinerario) {
     public boolean registrarOcorrencia(String token, String chavePublicaDenunciado, String idItinerario, String motivo) {
         Usuario autor = userService.validarSessao(token);
         if (autor == null) return false;
-        blockchain.Transacao tx = new blockchain.Transacao(
-                blockchain.TipoTransacao.OCORRENCIA,
+        Transacao tx = new Transacao(
+                TipoTransacao.OCORRENCIA,
                 autor.getChavePublica(),
                 Map.of(chavePublicaDenunciado, 0.0),
                 idItinerario,
@@ -997,14 +1422,14 @@ public String reservarViagem(String token, Itinerario itinerario) {
         String pub = u.getChavePublica();
         Map<String, Object> info = new LinkedHashMap<>();
         info.put("chavePublica", pub);
-        info.put("saldoDisponivel", blockchain.getValidadorEstado().getSaldoDisponivel(pub));
-        info.put("saldoBloqueado", blockchain.getValidadorEstado().getSaldoBloqueado(pub));
-        info.put("notaMedia", blockchain.getValidadorEstado().getMediaReputacao(pub));
-        info.put("ocorrencias", blockchain.getValidadorEstado().getOcorrencias(pub));
+        info.put("saldoDisponivel", blockchain.getValidarEstado().getSaldoDisponivel(pub));
+        info.put("saldoBloqueado", blockchain.getValidarEstado().getSaldoBloqueado(pub));
+        info.put("notaMedia", blockchain.getValidarEstado().getMediaReputacao(pub));
+        info.put("ocorrencias", blockchain.getValidarEstado().getOcorrencias(pub));
         return info;
     }
 
-    public List<blockchain.Transacao> auditarLedger(String filtroItinerarioOuChave) {
+    public List<Transacao> auditarLedger(String filtroItinerarioOuChave) {
         return blockchain.auditarPorItinerarioOuUsuario(filtroItinerarioOuChave);
     }
 }

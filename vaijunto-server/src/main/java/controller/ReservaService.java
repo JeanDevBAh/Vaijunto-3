@@ -31,6 +31,8 @@ public class ReservaService {
     private final Grafo grafo;
     private final Map<String, Reserva> reservas;
     private final Map<String, TxHold> holds = new ConcurrentHashMap<>();
+    private final Map<String, CancelamentoHold> cancelamentosPreparados = new ConcurrentHashMap<>();
+    private final Map<String, String> cancelamentoPorReserva = new ConcurrentHashMap<>();
 
     // Null = sem log
     private final Wal wal;
@@ -59,12 +61,28 @@ public class ReservaService {
             this.criadoEm = System.currentTimeMillis();
             this.expiraEm = expiraEm;
         }
+
+    }
+
+    private static final class CancelamentoHold {
+        final String cancelamentoId;
+        final String idReserva;
+        final String login;
+
+        private CancelamentoHold(String cancelamentoId, String idReserva, String login) {
+            this.cancelamentoId = cancelamentoId;
+            this.idReserva = idReserva;
+            this.login = login;
+        }
     }
 
     // ---------- replay (NÃO grava no log) ----------
 
     /** Recria a reserva e volta a ocupar um lugar em cada trecho dela. */
     public void aplicarCriacao(Evento e, CaronaService caronaService, UserService userService) {
+        if (reservas.containsKey(e.id)) {
+            return;
+        }
         List<Trecho> trechos = new ArrayList<>();
         for (Evento.TrechoRef ref : e.trechos) {
             Trecho t = caronaService.buscarTrecho(
@@ -129,6 +147,9 @@ public class ReservaService {
             return false;
         }
         synchronized (this) {
+            if (reservas.containsKey(txId)) {
+                return reservas.get(txId).isAtiva();
+            }
             if (holds.containsKey(txId)) {
                 return true;
             }
@@ -145,18 +166,34 @@ public class ReservaService {
         }
     }
 
-    public TxHold confirmarTx(String txId) {
+    public boolean confirmarTx(String txId) {
+        return confirmarTx(txId, true);
+    }
+
+    public boolean aplicarConfirmacaoTx(String txId) {
+        return confirmarTx(txId, false);
+    }
+
+    private boolean confirmarTx(String txId, boolean registrarNoWal) {
         if (txId == null || txId.isBlank()) {
-            return null;
+            return false;
         }
         synchronized (this) {
-            TxHold hold = holds.remove(txId);
-            if (hold == null) {
-                return null;
+            Reserva reservaExistente = reservas.get(txId);
+            if (reservaExistente != null) {
+                return reservaExistente.isAtiva();
             }
-            Reserva reserva = new Reserva(hold.login, hold.login, hold.trechos);
+            TxHold hold = holds.get(txId);
+            if (hold == null) {
+                return false;
+            }
+            Reserva reserva = new Reserva(hold.txId, hold.login, hold.login, hold.trechos);
+            if (registrarNoWal && wal != null) {
+                wal.adicionar(Evento.reservaCriada(reserva));
+            }
+            holds.remove(txId);
             reservas.put(reserva.getId(), reserva);
-            return hold;
+            return true;
         }
     }
 
@@ -165,6 +202,9 @@ public class ReservaService {
             return false;
         }
         synchronized (this) {
+            if (reservas.containsKey(txId)) {
+                return false;
+            }
             TxHold hold = holds.remove(txId);
             if (hold == null) {
                 return true;
@@ -232,7 +272,16 @@ public class ReservaService {
             return false;
         }
         synchronized (reserva) {
-            if (reserva.isAtiva() && reserva.getLoginPassageiro().equals(login)) {
+            if (!reserva.getLoginPassageiro().equals(login)) {
+                return false;
+            }
+            if (!reserva.isAtiva()) {
+                return true;
+            }
+            if (cancelamentoPorReserva.containsKey(idReserva)) {
+                return false;
+            }
+            if (reserva.isAtiva()) {
                 if (wal != null) {
                     wal.adicionar(Evento.reservaCancelada(idReserva));
                 }
@@ -241,6 +290,57 @@ public class ReservaService {
             }
         }
         return false;
+    }
+
+    public synchronized boolean prepararCancelamento(String cancelamentoId, String idReserva, String login) {
+        if (cancelamentoId == null || cancelamentoId.isBlank()
+                || idReserva == null || idReserva.isBlank()
+                || login == null || login.isBlank()) {
+            return false;
+        }
+        CancelamentoHold existente = cancelamentosPreparados.get(cancelamentoId);
+        if (existente != null) {
+            return existente.idReserva.equals(idReserva) && existente.login.equals(login);
+        }
+        Reserva reserva = reservas.get(idReserva);
+        if (reserva == null || !reserva.isAtiva() || !login.equals(reserva.getLoginPassageiro())
+                || cancelamentoPorReserva.containsKey(idReserva)) {
+            return false;
+        }
+        CancelamentoHold hold = new CancelamentoHold(cancelamentoId, idReserva, login);
+        cancelamentosPreparados.put(cancelamentoId, hold);
+        cancelamentoPorReserva.put(idReserva, cancelamentoId);
+        return true;
+    }
+
+    public synchronized boolean abortarCancelamento(String cancelamentoId) {
+        CancelamentoHold hold = cancelamentosPreparados.remove(cancelamentoId);
+        if (hold != null) {
+            cancelamentoPorReserva.remove(hold.idReserva, cancelamentoId);
+        }
+        return true;
+    }
+
+    public synchronized boolean confirmarCancelamento(String cancelamentoId, String idReserva, String login) {
+        CancelamentoHold hold = cancelamentosPreparados.get(cancelamentoId);
+        if (hold != null && (!hold.idReserva.equals(idReserva) || !hold.login.equals(login))) {
+            return false;
+        }
+        Reserva reserva = reservas.get(idReserva);
+        if (reserva == null || !login.equals(reserva.getLoginPassageiro())) {
+            return false;
+        }
+        if (reserva.isAtiva()) {
+            if (hold == null && cancelamentoPorReserva.containsKey(idReserva)) {
+                return false;
+            }
+            if (wal != null) {
+                wal.adicionar(Evento.reservaCancelada(idReserva));
+            }
+            reserva.cancelar();
+        }
+        abortarCancelamento(cancelamentoId);
+        return true;
     }
 
     public List<Reserva> listarReservasPorPassageiro(String login) {

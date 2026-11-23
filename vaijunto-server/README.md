@@ -36,8 +36,11 @@ Cada empresa opera sua própria aplicação de servidor, gerenciando exclusivame
    * Algoritmo DFS (Busca em Profundidade) que combina trechos de caronas locais com trechos descobertos via chamadas REST (`GET /api/caronas/origem-destino`) nos *peers* ativos.
 
 2. **Atomicidade Distribuída: Protocolo 2PC (`ReservaService.java` & `ClienteConsorcio.java`)**:
-   * **Fase 1 (Prepare)**: Solicita a reserva temporária/bloqueio dos assentos aos servidores parceiros.
-   * **Fase 2 (Commit / Rollback)**: Se todos aprovarem, efetiva a confirmação (`/confirmar`). Caso qualquer parceiro recuse ou caia, dispara a mensagem de cancelamento (`/cancelar`) para todos os trechos previamente bloqueados.
+   * **Fase 1 (Prepare)**: Reserva temporariamente os assentos em todos os servidores participantes e retém o saldo do passageiro no estado financeiro local.
+   * **Decisão de Commit**: Após todos os participantes prepararem, o consórcio confirma `ESCROW_LOCK` na blockchain. Esse bloco é a decisão durável de commit do 2PC e converte a retenção temporária em saldo bloqueado.
+   * **Fase 2 (Commit / Rollback)**: Com a decisão registrada, efetiva os assentos e grava a reserva no WAL. Se alguma preparação falhar antes do lock, registra `ABORT` antes de liberar os recursos e envia a decisão a todos os participantes, inclusive àqueles cujo prepare expirou ou teve resposta perdida. Notificações de commit/abort para peers indisponíveis são persistidas no WAL e repetidas após o retorno do peer ou a recuperação do coordenador.
+   * **Certificado de consenso**: Cada membro assina seu voto para o hash do bloco; a maioria do consórcio configurado é verificada localmente antes de aceitar o commit e também ao carregar/sincronizar a cadeia. Cada nó persiste seu voto por altura para não votar em dois hashes concorrentes.
+   * **Cancelamento da reserva**: O servidor calcula o prazo pelo horário de partida do primeiro trecho. Os assentos entram em prepare nos participantes, e só são liberados depois que o cancelamento financeiro está confirmado na blockchain; o resultado e as tentativas pendentes são recuperados do WAL.
 
 3. **Exclusão Mútua & Precedência (`CaronaService.java`)**:
    * Controle estrito de concorrência local por travas (`ReentrantLock` / `synchronized`) no nó dono do trecho. A ordenação de chegada no nó validador desempata disputas simultâneas em relógios desincronizados.
@@ -49,7 +52,12 @@ Cada empresa opera sua própria aplicação de servidor, gerenciando exclusivame
    * *Heartbeat* periódico entre instâncias para detectar nós *down* e desviar rotas indisponíveis.
 
 6. **Persistência e Recuperação via WAL (`Wal.java`)**:
-   * Registro sequencial em disco (`wal.log`) de todas as etapas de transação (`PREPARAR`, `CONFIRMAR`, `CANCELAR`). No *startup*, o servidor lê o log e limpa transações pendentes/órfãs, deixando o estado consistente.
+   * Registro sequencial em disco (`wal.log`) das decisões, participantes e tentativas pendentes. No *startup*, o servidor reconstrói o estado das transações e retoma as notificações ainda não confirmadas, preservando a decisão terminal de commit ou abort.
+
+7. **Validação Financeira e Integridade da Blockchain (`ValidarEstado.java` & `Blockchain.java`)**:
+   * O bloqueio verifica saldo, unicidade do itinerário, assinatura e divisão; o release exige autorização do passageiro e repassa exatamente os valores bloqueados; o cancelamento exige autorização e calcula o rateio pelo horário de partida: antes dele, 100% de estorno; a partir dele, 70% ao passageiro e 30% aos motoristas.
+   * A cadeia inteira é revalidada desde o gênesis: índices, hashes, encadeamento, assinaturas, identificadores únicos e regras financeiras. Ledgers inválidos ficam preservados para diagnóstico, não aceitam novos blocos e só são substituídos após sincronização com uma cadeia válida.
+   * Os testes cobrem assinatura/hash alterados, blocos com índice ou elo inválido, transações financeiramente inválidas e recuperação de ledger adulterado.
 
 ---
 
@@ -404,7 +412,7 @@ docker stop vaijunto-server-2
 
 ```
 
-   * *Comportamento observado*: O `MonitorPeers` dos outros servidores detectará o erro. As buscas de itinerário continuarão funcionando desviando dos trechos da Empresa 2. Transações 2PC em andamento contendo a Empresa 2 sofrerão *rollback* atômico.
+   * *Comportamento observado*: O `MonitorPeers` dos outros servidores detectará o erro. As buscas de itinerário continuarão funcionando desviando dos trechos da Empresa 2. Se uma transação 2PC falhar antes do `ESCROW_LOCK`, o coordenador registra o abort e libera os recursos locais; a notificação ao peer indisponível fica pendente e é repetida quando ele retornar.
 
 2. **Recuperação e Consistência (WAL)**:
 ```bash
@@ -412,6 +420,6 @@ docker start vaijunto-server-2
 
 ```
 
-   * *Comportamento observado*: O nó lerá o arquivo `wal.log` no boot, desfará pré-reservas não concluídas e reativará os serviços de forma consistente no consórcio.
+   * *Comportamento observado*: O nó lê o arquivo `wal.log` no boot, reconstitui prepares e decisões e retoma as tentativas de notificação pendentes. Um prepare atrasado é recusado se o nó já registrou o abort, e uma decisão de commit nunca é revertida.
 
 ---

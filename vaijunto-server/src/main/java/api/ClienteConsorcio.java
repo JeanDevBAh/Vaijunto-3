@@ -1,5 +1,6 @@
 package api;
 
+import blockchain.VotoBloco;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
@@ -93,6 +94,34 @@ public class ClienteConsorcio {
         String corpo = gson.toJson(payload);
         String url = urlBase + ServidorApi.PREFIXO + "/reservas/cancelar";
         JsonObject json = gson.fromJson(post(url, corpo), JsonObject.class);
+        return json.has("sucesso") && json.get("sucesso").getAsBoolean();
+    }
+
+    public boolean prepararCancelamento(String urlBase, String cancelamentoId,
+                                        String loginPassageiro, String idReserva) {
+        return comandoCancelamento(urlBase, "preparar", cancelamentoId, loginPassageiro, idReserva);
+    }
+
+    public boolean confirmarCancelamento(String urlBase, String cancelamentoId,
+                                         String loginPassageiro, String idReserva) {
+        return comandoCancelamento(urlBase, "confirmar", cancelamentoId, loginPassageiro, idReserva);
+    }
+
+    public boolean abortarCancelamento(String urlBase, String cancelamentoId) {
+        Map<String, Object> payload = Map.of("cancelamentoId", cancelamentoId);
+        JsonObject json = gson.fromJson(post(
+                urlBase + ServidorApi.PREFIXO + "/reservas/cancelar/abortar", gson.toJson(payload)), JsonObject.class);
+        return json.has("sucesso") && json.get("sucesso").getAsBoolean();
+    }
+
+    private boolean comandoCancelamento(String urlBase, String acao, String cancelamentoId,
+                                        String loginPassageiro, String idReserva) {
+        Map<String, Object> payload = new LinkedHashMap<>();
+        payload.put("cancelamentoId", cancelamentoId);
+        payload.put("passageiroLogin", loginPassageiro);
+        payload.put("idReserva", idReserva);
+        String url = urlBase + ServidorApi.PREFIXO + "/reservas/cancelar/" + acao;
+        JsonObject json = gson.fromJson(post(url, gson.toJson(payload)), JsonObject.class);
         return json.has("sucesso") && json.get("sucesso").getAsBoolean();
     }
 
@@ -197,40 +226,60 @@ public class ClienteConsorcio {
     }
 //BLOCKCHAIN
 
-    // 1. Envia bloco candidato para o peer validar e votar (retorna true se HTTP 200)
-    public boolean enviarVotoBloco(String baseUrl, String jsonBloco) {
+    // 1. Envia bloco candidato ao peer e obtém voto digitalmente assinado.
+    public VotoBloco solicitarVotoBloco(String baseUrl, String jsonBloco) {
         try {
             HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(baseUrl + "/blockchain/votar"))
-                    .header("Content-Type", "application/json")
+                    .uri(URI.create(baseUrl + ServidorApi.PREFIXO + "/blockchain/votar"))
+                    .header(HEADER_TOKEN, token)
+                    .header("Content-Type", "application/json; charset=utf-8")
                     .timeout(Duration.ofSeconds(3))
-                    .POST(HttpRequest.BodyPublishers.ofString(jsonBloco))
+                    .POST(HttpRequest.BodyPublishers.ofString(jsonBloco, StandardCharsets.UTF_8))
                     .build();
             HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
-            return response.statusCode() == 200;
-        } catch (Exception e) {
-            return false;
+            if (response.statusCode() != 200) {
+                return null;
+            }
+            JsonObject body = gson.fromJson(response.body(), JsonObject.class);
+            return body.has("voto") ? gson.fromJson(body.get("voto"), VotoBloco.class) : null;
+        } catch (IOException e) {
+            return null;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return null;
         }
     }
 
-    // 2. Notifica o peer para salvar o bloco que já atingiu quórum
-    public void enviarCommitBloco(String baseUrl, String jsonBloco) {
+    // 2. Notifica o peer para verificar o certificado de quórum e gravar o bloco.
+    public boolean enviarCommitBloco(String baseUrl, String jsonBloco) {
         try {
             HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(baseUrl + "/blockchain/commit"))
-                    .header("Content-Type", "application/json")
+                    .uri(URI.create(baseUrl + ServidorApi.PREFIXO + "/blockchain/commit"))
+                    .header(HEADER_TOKEN, token)
+                    .header("Content-Type", "application/json; charset=utf-8")
                     .timeout(Duration.ofSeconds(3))
-                    .POST(HttpRequest.BodyPublishers.ofString(jsonBloco))
+                    .POST(HttpRequest.BodyPublishers.ofString(jsonBloco, StandardCharsets.UTF_8))
                     .build();
-            http.send(request, HttpResponse.BodyHandlers.ofString());
-        } catch (Exception ignored) {}
+            HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() != 200) {
+                return false;
+            }
+            JsonObject body = gson.fromJson(response.body(), JsonObject.class);
+            return body.has("sucesso") && body.get("sucesso").getAsBoolean();
+        } catch (IOException e) {
+            return false;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            return false;
+        }
     }
 
     // 3. Baixa a cadeia completa de um peer para sincronização/auditoria
     public String buscarCadeiaPeer(String baseUrl) {
         try {
             HttpRequest request = HttpRequest.newBuilder()
-                    .uri(URI.create(baseUrl + "/blockchain/cadeia"))
+                    .uri(URI.create(baseUrl + ServidorApi.PREFIXO + "/blockchain/cadeia"))
+                    .header(HEADER_TOKEN, token)
                     .timeout(Duration.ofSeconds(3))
                     .GET()
                     .build();

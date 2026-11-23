@@ -25,7 +25,7 @@ Cada empresa opera sua própria aplicação de servidor, gerenciando exclusivame
 
 ### Componentes Chave:
 
-* **`vaijunto-client`**: Aplicação cliente (GUI JavaFX e simulador headless). Conecta-se exclusivamente ao servidor TCP da sua empresa de origem.
+* **`vaijunto-client`**: Aplicação cliente (GUI JavaFX e simulador headless). Conecta-se exclusivamente ao servidor TCP da sua empresa de origem; os dashboards permitem consultar carteira e ledger, depositar créditos, concluir viagens, avaliar e registrar ocorrências.
 * **`vaijunto-server`**: Nó autônomo do consórcio. Contém os serviços de negócio, barramento TCP local para clientes, API REST para *peers*, motor de busca em grafo, gerenciador de locks e log de persistência WAL.
 
 ---
@@ -50,6 +50,10 @@ Cada empresa opera sua própria aplicação de servidor, gerenciando exclusivame
 
 6. **Persistência e Recuperação via WAL (`Wal.java`)**:
    * Registro sequencial em disco (`wal.log`) de todas as etapas de transação (`PREPARAR`, `CONFIRMAR`, `CANCELAR`). No *startup*, o servidor lê o log e limpa transações pendentes/órfãs, deixando o estado consistente.
+
+7. **Operações do Problema 3 na interface JavaFX**:
+   * Os dashboards de passageiro e motorista expõem as operações de carteira, depósito, conclusão da viagem, avaliação, ocorrência e consulta filtrada do ledger oferecidas pelo servidor.
+   * Cada trecho do itinerário informa o login do motorista e a empresa responsável; o passageiro também pode selecionar o motorista envolvido para direcionar avaliações e ocorrências.
 
 ---
 

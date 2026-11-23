@@ -82,6 +82,20 @@ public class CaronaService {
         }
         return null;
     }
+
+    public Trecho buscarTrechoPorId(String trechoId) {
+        if (trechoId == null || trechoId.isBlank()) {
+            return null;
+        }
+        for (Carona carona : caronas.values()) {
+            for (Trecho trecho : carona.getTrechos()) {
+                if (trechoId.equals(trecho.getTrechoId())) {
+                    return trecho;
+                }
+            }
+        }
+        return null;
+    }
     
     public synchronized String criarCarona(List<Cidades> rota, String data, String hora,
                   int vagasTotais, boolean ativaOuNao, List<Double> precos, String motorista){
