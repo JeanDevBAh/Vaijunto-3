@@ -38,6 +38,7 @@ Cada empresa opera sua própria aplicação de servidor, gerenciando exclusivame
 2. **Atomicidade Distribuída: Protocolo 2PC (`ReservaService.java` & `ClienteConsorcio.java`)**:
    * **Fase 1 (Prepare)**: Reserva temporariamente os assentos em todos os servidores participantes e retém o saldo do passageiro no estado financeiro local.
    * **Decisão de Commit**: Após todos os participantes prepararem, o consórcio confirma `ESCROW_LOCK` na blockchain. Esse bloco é a decisão durável de commit do 2PC e converte a retenção temporária em saldo bloqueado.
+   * **Verificação no participante**: O commit só efetiva uma preparação correspondente ao passageiro e aos IDs de todos os trechos locais autorizados na assinatura da carteira, após validar o `ESCROW_LOCK` e seu certificado na cadeia. Se o lock não estiver disponível, o nó tenta sincronizar com os peers e recusa o commit enquanto não houver prova válida. Um itinerário cancelado não pode ser confirmado; uma repetição após release permanece idempotente.
    * **Fase 2 (Commit / Rollback)**: Com a decisão registrada, efetiva os assentos e grava a reserva no WAL. Se alguma preparação falhar antes do lock, registra `ABORT` antes de liberar os recursos e envia a decisão a todos os participantes, inclusive àqueles cujo prepare expirou ou teve resposta perdida. Notificações de commit/abort para peers indisponíveis são persistidas no WAL e repetidas após o retorno do peer ou a recuperação do coordenador.
    * **Certificado de consenso**: Cada membro assina seu voto para o hash do bloco; a maioria do consórcio configurado é verificada localmente antes de aceitar o commit e também ao carregar/sincronizar a cadeia. Cada nó persiste seu voto por altura para não votar em dois hashes concorrentes.
    * **Cancelamento da reserva**: O servidor calcula o prazo pelo horário de partida do primeiro trecho. Os assentos entram em prepare nos participantes, e só são liberados depois que o cancelamento financeiro está confirmado na blockchain; o resultado e as tentativas pendentes são recuperados do WAL.
@@ -50,12 +51,27 @@ Cada empresa opera sua própria aplicação de servidor, gerenciando exclusivame
 
 5. **Tolerância a Falhas & Monitoramento (`MonitorPeers.java`)**:
    * *Heartbeat* periódico entre instâncias para detectar nós *down* e desviar rotas indisponíveis.
+   * Nós com monitor ativo verificam periodicamente cadeias válidas dos peers e podem recuperar blocos confirmados após retornar.
+   * Em três membros, dois votos confirmam um bloco e um voto não basta. Propostas sem quórum ou concorrentes podem, entretanto, deixar votos persistidos que bloqueiam novas propostas naquela altura mesmo após o retorno dos nós. Sincronizar uma cadeia confirmada não resolve todos esses casos; não apague votos do WAL para contornar o problema.
 
 6. **Persistência e Recuperação via WAL (`Wal.java`)**:
    * Registro sequencial em disco (`wal.log`) das decisões, participantes e tentativas pendentes. No *startup*, o servidor reconstrói o estado das transações e retoma as notificações ainda não confirmadas, preservando a decisão terminal de commit ou abort.
 
 7. **Validação Financeira e Integridade da Blockchain (`ValidarEstado.java` & `Blockchain.java`)**:
+   * A emissão é simulada e sem lastro: uma única emissão inicial de 1.000 créditos por chave pública de carteira, assinada pela empresa; depósitos adicionais estão desabilitados. A regra não impede uma pessoa de criar várias carteiras.
+   * Sem quórum, o cadastro permanece e o crédito fica pendente. O servidor tenta emiti-lo novamente, mas a limitação de consenso acima pode impedir a confirmação mesmo após o retorno dos nós.
+   * Emissões iniciais antigas reconhecidas são preservadas, assim como depósitos legados anteriores à ativação da nova política. Todos os nós devem ser atualizados conjuntamente: versões anteriores não impõem a política.
    * O bloqueio verifica saldo, unicidade do itinerário, assinatura e divisão; o release exige autorização do passageiro e repassa exatamente os valores bloqueados; o cancelamento exige autorização e calcula o rateio pelo horário de partida: antes dele, 100% de estorno; a partir dele, 70% ao passageiro e 30% aos motoristas.
+   * Nas novas reservas, passageiro e empresa de cadastro autorizam a empresa recebedora e o rateio por empresa dos motoristas. O release registra, no mesmo bloco, lançamentos do escrow para a empresa e da empresa para todos os motoristas; o cancelamento inclui também eventual estorno ao passageiro. Os efeitos são aplicados atomicamente, sem saldo intermediário disponível na empresa.
+   * A conciliação mensal agrupa os repasses confirmados por empresa recebedora e empresa dos motoristas, detalha itinerários, cancelamentos, estornos e lançamentos, e informa hashes/alturas dos blocos. O mês usa o horário de confirmação do bloco em UTC. Consulte pelo botão **Conciliar mês** no painel do cliente ou pela ação TCP `CONCILIAR_MES` com `data` no formato `AAAA-MM`. Compare relatórios de nós sincronizados para verificar que usam o mesmo `hashCadeia`.
+   * O horário do bloco é informado pelo nó proponente e não é uma fonte de tempo confiável independente; a atribuição ao mês pode ser incorreta se seu relógio estiver errado ou for manipulado. Os saldos e preços ainda usam `double`, portanto permanece necessária uma migração para unidades monetárias exatas.
+   * Conforme o modelo escolhido, a empresa do passageiro paga diretamente os motoristas: a conciliação é informativa e não cria uma segunda dívida ou liquidação em tokens entre empresas. A associação de um motorista à empresa é aquela autorizada na reserva, não uma prova independente de cadastro na empresa do motorista.
+   * Reservas antigas sem rateio por empresa continuam verificáveis e podem ser concluídas/canceladas segundo suas regras anteriores. Seus movimentos aparecem com `semRateio: true`, e o relatório com `completo: false`: não é possível determinar os totais por empresa desses registros.
+   * Ledgers antigos continuam verificáveis, mas novas propostas de reserva precisam da autorização da empresa e do rateio por empresa. Atualize todos os nós e clientes em conjunto; versões anteriores não impõem essas regras em propostas ou assinaturas.
+   * Novas reservas também exigem os IDs dos trechos e um hash do login com o nonce na autorização assinada. Esse hash não garante sigilo do login contra adivinhação. Reservas antigas já confirmadas e o histórico são preservados; prepares antigos ainda pendentes, sem essa prova assinada, ficam bloqueados e exigem tratamento operacional, sem confirmação automática. Atualize simultaneamente todos os servidores e clientes: nós antigos não aplicam esta proteção.
+   * A autenticação interservidores ainda usa token compartilhado; protegê-lo e substituir o valor de desenvolvimento continua necessário. A validação do commit não impede solicitações de prepare abusivas por quem possui o token.
+   * A consulta de commit usa a cadeia local, sincronizando quando o lock não está nela. Um nó isolado pode desconhecer um cancelamento confirmado em outra parte da rede; a expiração do prepare também não é uma prova distribuída de ausência de decisão. A coordenação entre expiração, cancelamento e commit ainda precisa ser fortalecida para garantir atomicidade sob partições e concorrência.
+   * Blocos são gravados em arquivo temporário, sincronizados e substituídos atomicamente antes da confirmação em memória. Em caso de erro de persistência, o nó interrompe novas confirmações e deve ser reiniciado após a investigação; a operação pode ter resultado incerto caso a falha ocorra após a substituição do arquivo.
    * A cadeia inteira é revalidada desde o gênesis: índices, hashes, encadeamento, assinaturas, identificadores únicos e regras financeiras. Ledgers inválidos ficam preservados para diagnóstico, não aceitam novos blocos e só são substituídos após sincronização com uma cadeia válida.
    * Os testes cobrem assinatura/hash alterados, blocos com índice ou elo inválido, transações financeiramente inválidas e recuperação de ledger adulterado.
 
@@ -83,13 +99,9 @@ A API REST do **VaiJunto 2.0** permite a comunicação inter-servidores (*peer-t
 | :---: | :--- | :--- | :--- | :--- |
 | **`GET`** | `/api/v1/saude` | Health-check e identificação do nó | Monitoramento ativo (*Heartbeat*) | `200`, `405` |
 | **`GET`** | `/api/v1/trechos` | Consulta trechos com vagas em uma data | Descoberta distribuída em Grafo P2P | `200`, `400`, `405` |
-| **`POST`** | `/api/v1/reservas` | Solicita e confirma reserva direta | Execução de reserva remota | `200`, `400`, `409` |
-| **`POST`** | `/api/v1/reservas/cancelar` | Cancela uma reserva existente de usuário | Liberação de assentos / Rollback | `200`, `400`, `405` |
-| **`GET`** | `/api/v1/reservas/estado` | Consulta o status de uma reserva por ID | Auditoria de estado do nó | `200`, `400`, `405` |
 | **`POST`** | `/api/v1/tx/{txId}/prepare` | **Fase 1 do 2PC**: Reserva temporária de assentos | Voto *Prepare* com retenção por TTL | `200`, `400`, `401`, `409` |
 | **`POST`** | `/api/v1/tx/{txId}/commit` | **Fase 2 do 2PC**: Efetiva a reserva temporária | *Global Commit* (Efetivação atômica) | `200`, `401`, `409` |
 | **`POST`** | `/api/v1/tx/{txId}/abort` | **Fase 2 do 2PC**: Cancela o bloqueio e libera vagas | *Global Abort* (Desfazimento) | `200`, `401`, `409` |
-| **`GET`** | `/api/v1/tx/{txId}/estado` | Consulta o estado transacional local | Resolução de incertezas e reconciliação | `200`, `401` |
 
 ---
 
@@ -185,6 +197,7 @@ Solicita a retenção temporária de assentos para uma transação distribuída 
 
 ### 4. Fase 2 do 2PC: Confirmação Global (*Commit*)
 Efetiva definitivamente a reserva do assento previamente bloqueado no estado `PREPARADA`.
+Retorna `409` sem gravar uma nova decisão de commit se faltar escrow certificado compatível com o prepare, se o ledger não puder ser validado ou se a reserva tiver sido cancelada.
 
 - **Endpoint:** `POST /api/v1/tx/{txId}/commit`
 - **Cabeçalho:** `X-Consorcio-Token: <token>`
@@ -219,65 +232,10 @@ Cancela a retenção temporária do assento em caso de desistência ou recusa de
 
 ---
 
-### 6. Consulta do Estado Transacional
-Permite a auditoria e a resolução de incertezas de outros nós em relação ao estado de uma transação.
+### 6. Reservas distribuídas
+Reservas e cancelamentos são processados somente pelo fluxo de transação distribuída e pelo ledger. Os endpoints diretos `/api/v1/reservas` e `/api/v1/reservas/cancelar` foram removidos para impedir personificação de passageiros e cancelamentos fora do fluxo financeiro.
 
-- **Endpoint:** `GET /api/v1/tx/{txId}/estado`
-- **Cabeçalho:** `X-Consorcio-Token: <token>`
-- **Resposta de Sucesso (`200 OK`):**
-  ```json
-  {
-    "txId": "7a3b8c9d-1234-5678-90ab-cdef12345678",
-    "estado": "PREPARADA",
-    "empresaId": "EMPRESA_A"
-  }
-  ```
-
----
-
-### 7. Gestão Direta de Reservas Remotas
-Usado para criação ou cancelamento direto de reservas entre nós do consórcio fora do fluxo de transação distribuída multi-trecho.
-
-#### **Efetuar Reserva Direta:**
-- **Endpoint:** `POST /api/v1/reservas`
-- **Corpo da Requisição (JSON):**
-  ```json
-  {
-    "passageiroLogin": "passageiro_123",
-    "trechos": [
-      {
-        "caronaId": "550e8400-e29b-41d4-a716-446655440000",
-        "origem": "VALENTINE",
-        "destino": "RHODES"
-      }
-    ]
-  }
-  ```
-- **Resposta de Sucesso (`200 OK`):**
-  ```json
-  {
-    "sucesso": true,
-    "idReserva": "reserva-uuid-456",
-    "mensagem": "Reserva confirmada no peer."
-  }
-  ```
-
-#### **Cancelar Reserva Remota:**
-- **Endpoint:** `POST /api/v1/reservas/cancelar`
-- **Corpo da Requisição (JSON):**
-  ```json
-  {
-    "passageiroLogin": "passageiro_123",
-    "idReserva": "reserva-uuid-456"
-  }
-  ```
-- **Resposta de Sucesso (`200 OK`):**
-  ```json
-  {
-    "sucesso": true,
-    "mensagem": "Reserva cancelada no peer."
-  }
-  ```
+As operações sensíveis são assinadas pela carteira local do passageiro. A assinatura de reserva cobre o rateio dos pagamentos e o horário previsto de partida. Somente o passageiro pode declarar a conclusão e autorizar o release após esse horário; esse critério não comprova chegada física.
 
 ---
 
@@ -368,9 +326,14 @@ Ou diretamente via Docker Compose:
 
 ```bash
 cd vaijunto-server
+./provision-consorcio-keys.sh data-lab
 docker-compose -f docker-compose.lab.yml up --build
 
 ```
+
+O provisionamento cria uma chave aleatória por empresa e o roster público compartilhado; as chaves privadas ficam nos diretórios persistentes de dados, com permissão restrita. Não copie nem versione `company-private.pk8`. As carteiras de usuários são geradas no cliente e armazenadas cifradas localmente em `~/.vaijunto/wallets`; o servidor recebe somente a chave pública. Para produção, execute `./provision-consorcio-keys.sh data` antes de subir o Compose e proteja os diretórios `data/`.
+
+O estado anterior foi preservado em `archive/legacy-state-2026-12-07/`. O ambiente `data-lab/` atual usa chaves novas e inicia um ledger vazio; não copie WALs antigos para ele, pois cadastros legados não contêm a chave pública da carteira.
 
 ---
 

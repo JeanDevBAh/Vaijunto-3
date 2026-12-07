@@ -97,21 +97,4 @@ public class CriptoUtil {
         }
     }
 
-    // Gera um par de chaves ECDSA determinístico a partir de uma semente (ex: UUID do usuário)
-    // Garante que após o replay do WAL o usuário recupere exatamente a mesma carteira na blockchain
-    public static KeyPair gerarParDeChavesDeterministico(String semente) {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            byte[] seedBytes = digest.digest(semente.getBytes(StandardCharsets.UTF_8));
-            SecureRandom random = SecureRandom.getInstance("SHA1PRNG");
-            random.setSeed(seedBytes);
-
-            KeyPairGenerator keyGen = KeyPairGenerator.getInstance("EC");
-            keyGen.initialize(256, random);
-            return keyGen.generateKeyPair();
-        } catch (Exception e) {
-            throw new RuntimeException("Erro ao gerar par de chaves determinístico", e);
-        }
-    }
-    
 }

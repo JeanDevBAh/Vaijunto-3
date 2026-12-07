@@ -30,6 +30,7 @@ public class Evento {
     public String senha;
     public String usuarioId;
     public String tipoUser;
+    public String chavePublica;
 
     // --- carona / reserva ---
     public String id;           // id da carona ou da reserva
@@ -102,6 +103,7 @@ public class Evento {
         e.senha = u.getSenha();
         e.usuarioId = u.getId();
         e.tipoUser = u.getTipoUser() == null ? null : u.getTipoUser().name();
+        e.chavePublica = u.getChavePublica();
         return e;
     }
 
@@ -218,6 +220,14 @@ public class Evento {
         e.tipo = TipoEvento.TX_COMMIT;
         e.txId = txId;
         e.estadoTx = "COMMIT";
+        return e;
+    }
+
+    public static Evento txConsensoPendente(String txId) {
+        Evento e = new Evento();
+        e.tipo = TipoEvento.TX_CONSENSO_PENDENTE;
+        e.txId = txId;
+        e.estadoTx = "AGUARDANDO_CONSENSO";
         return e;
     }
 

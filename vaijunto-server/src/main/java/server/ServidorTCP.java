@@ -48,6 +48,7 @@ public class ServidorTCP {
         }
 
         Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            gerenciador.encerrar();
             if (monitorHolder[0] != null) {
                 monitorHolder[0].parar();
             }

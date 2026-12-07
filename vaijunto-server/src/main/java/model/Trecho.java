@@ -22,6 +22,7 @@ public class Trecho {
     private Cidades cidadeDestino;
     private String motorista;
     private String chavePublicaMotorista;
+    private String chavePublicaEmpresa;
     private final int totalLugares;
     private int lugaresDisponiveis;
     private double preco;
@@ -157,6 +158,14 @@ public class Trecho {
 
     public void setChavePublicaMotorista(String chavePublicaMotorista) {
         this.chavePublicaMotorista = chavePublicaMotorista;
+    }
+
+    public String getChavePublicaEmpresa() {
+        return chavePublicaEmpresa;
+    }
+
+    public void setChavePublicaEmpresa(String chavePublicaEmpresa) {
+        this.chavePublicaEmpresa = chavePublicaEmpresa;
     }
 
     public synchronized List<Usuario> getPassageiros() {

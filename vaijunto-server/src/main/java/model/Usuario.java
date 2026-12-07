@@ -6,10 +6,11 @@ import java.util.UUID;
 /**
  * Representa um usuário cadastrado no VaiJunto.
  *
- * Armazena login, senha, identificador, nome, tipo de usuário e par de chaves ECDSA.
+ * Armazena login, senha, identificador, nome, tipo de usuário e chave pública da carteira.
  *
- * A senha e a chavePrivada são marcadas como transient para evitar que sejam
- * serializadas nas respostas enviadas pela rede.
+ * A senha é marcada como transient para evitar que seja serializada nas
+ * respostas enviadas pela rede. A chave privada permanece apenas na carteira
+ * do usuário.
  */
 public class Usuario {
 
@@ -19,7 +20,6 @@ public class Usuario {
     private String nome;
     private TipoUser tipoUser;
     private String chavePublica;            // Endereço/carteira global do usuário na rede
-    private transient String chavePrivada;  // Usada apenas localmente pelo servidor para assinar transações
 
     public Usuario(String login, String senha, String id, TipoUser tipoUser) {
         this.login = login;
@@ -66,14 +66,6 @@ public class Usuario {
 
     public void setChavePublica(String chavePublica) {
         this.chavePublica = chavePublica;
-    }
-
-    public String getChavePrivada() {
-        return chavePrivada;
-    }
-
-    public void setChavePrivada(String chavePrivada) {
-        this.chavePrivada = chavePrivada;
     }
 
     @Override

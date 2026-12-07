@@ -1,14 +1,17 @@
 package blockchain;
 
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.OutputStreamWriter;
-import java.io.Writer;
+import java.io.UncheckedIOException;
 import java.lang.reflect.Type;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.security.PublicKey;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -127,8 +130,43 @@ public class Blockchain {
                 || novoBloco.getTransacoes().isEmpty()) {
             return false;
         }
+        for (Transacao tx : novoBloco.getTransacoes()) {
+            if (tx == null || (tx.getTipo() == TipoTransacao.ESCROW_LOCK
+                    && (tx.getEmpresaRecebedora() == null || tx.getAssinaturaEmpresa() == null
+                            || tx.getRateioPorEmpresa() == null || tx.getTrechosAutorizados() == null))
+                    || (tx.getTipo() == TipoTransacao.DEPOSITO
+                            && !Transacao.EMISSAO_INICIAL_SIMULADA.equals(tx.getPoliticaEmissao()))) {
+                return false;
+            }
+        }
         ValidarEstado estadoCandidato = validarEstado.copiar();
         return validarTransacoes(novoBloco, estadoCandidato);
+    }
+
+    public synchronized boolean escrowConfirmado(String txId) {
+        return encontrarEscrowConfirmado(txId) != null;
+    }
+
+    public synchronized boolean isLedgerConfiavel() {
+        return !ledgerCorrompido && isCadeiaValida(cadeia);
+    }
+
+    public synchronized boolean escrowAutorizaPreparacao(
+            String txId, String empresaId, String login, List<String> trechos, boolean jaConfirmada) {
+        Transacao lock = encontrarEscrowConfirmado(txId);
+        return lock != null && (lock.autorizaPreparacao(empresaId, login, trechos)
+                || (jaConfirmada && lock.getTrechosAutorizados() == null));
+    }
+
+    private Transacao encontrarEscrowConfirmado(String txId) {
+        if (txId == null || txId.isBlank() || !isLedgerConfiavel()
+                || validarEstado.isItinerarioCancelado(txId)) return null;
+        for (Bloco bloco : cadeia) {
+            for (Transacao tx : bloco.getTransacoes()) {
+                if (tx.getTipo() == TipoTransacao.ESCROW_LOCK && txId.equals(tx.getIdItinerario())) return tx;
+            }
+        }
+        return null;
     }
 
     public synchronized boolean adicionarBlocoConfirmado(Bloco bloco){
@@ -139,12 +177,23 @@ public class Blockchain {
         if(!validarNovoBloco(copia) || !validarCertificadoQuorum(copia)){
             return false;
         }
+        List<Bloco> novaCadeia = new ArrayList<>(cadeia);
+        novaCadeia.add(copia);
+        try {
+            salvarEmDisco(novaCadeia);
+        } catch (PersistenciaIndeterminada e) {
+            aplicarBlocoEmMemoria(copia, novaCadeia);
+            throw e;
+        }
+        aplicarBlocoEmMemoria(copia, novaCadeia);
+        return true;
+    }
+
+    private void aplicarBlocoEmMemoria(Bloco copia, List<Bloco> novaCadeia) {
         for (Transacao tx : copia.getTransacoes()){
             validarEstado.aplicarTransacaoNoEstado(tx);
         }
-        cadeia.add(copia);
-        salvarEmDisco();
-        return true;
+        cadeia = novaCadeia;
     }
 
     public boolean isCadeiaValida(List<Bloco> cadeiaParaValidar){
@@ -225,10 +274,16 @@ public class Blockchain {
         if (!isCadeiaValida(copia)) {
             return false;
         }
+        try {
+            salvarEmDisco(copia);
+        } catch (PersistenciaIndeterminada e) {
+            this.cadeia = copia;
+            this.validarEstado.reconstruirEstado(this.cadeia);
+            throw e;
+        }
         this.cadeia = copia;
         this.validarEstado.reconstruirEstado(this.cadeia);
         ledgerCorrompido = false;
-        salvarEmDisco();
             return true;
         }
         return false;
@@ -247,7 +302,8 @@ public class Blockchain {
                 boolean bateItinerario = filtro.equals(tx.getIdItinerario());
                 boolean bateRemetente = filtro.equals(tx.getRemetente());
                 boolean bateDestinatario = tx.getDestinatarios().containsKey(filtro);
-                if (bateItinerario || bateRemetente || bateDestinatario){
+                boolean bateEmpresa = filtro.equals(tx.getEmpresaRecebedora());
+                if (bateItinerario || bateRemetente || bateDestinatario || bateEmpresa){
                     resultado.add(tx);
                 }
             }
@@ -255,11 +311,55 @@ public class Blockchain {
         return resultado;
     }
 
+    public synchronized ConciliacaoMensal.Relatorio conciliarMes(java.time.YearMonth mes) {
+        if (mes == null) throw new IllegalArgumentException("Mês obrigatório.");
+        if (ledgerCorrompido || !isCadeiaValida(cadeia)) {
+            throw new IllegalStateException("Ledger inválido; não é possível gerar conciliação.");
+        }
+        return ConciliacaoMensal.gerar(copiarCadeia(cadeia), mes);
+    }
+
     private void salvarEmDisco() {
-        try (Writer writer = new OutputStreamWriter(new FileOutputStream(caminhoArquivo), StandardCharsets.UTF_8)) {
-            gson.toJson(this.cadeia, writer);
+        salvarEmDisco(cadeia);
+    }
+
+    private void salvarEmDisco(List<Bloco> cadeiaParaSalvar) {
+        Path arquivo = Path.of(caminhoArquivo).toAbsolutePath();
+        Path temporario = null;
+        boolean substituido = false;
+        try {
+            temporario = Files.createTempFile(arquivo.getParent(), ".ledger-", ".tmp");
+            try (FileChannel canal = FileChannel.open(temporario, StandardOpenOption.WRITE)) {
+                ByteBuffer bytes = StandardCharsets.UTF_8.encode(gson.toJson(cadeiaParaSalvar));
+                while (bytes.hasRemaining()) canal.write(bytes);
+                canal.force(true);
+            }
+            Files.move(temporario, arquivo, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            substituido = true;
+            try (FileChannel diretorio = FileChannel.open(arquivo.getParent(), StandardOpenOption.READ)) {
+                diretorio.force(true);
+            }
         } catch (IOException e) {
-            System.err.println("[BLOCKCHAIN] Erro ao salvar ledger em disco: " + e.getMessage());
+            ledgerCorrompido = true;
+            if (substituido) {
+                throw new PersistenciaIndeterminada(e);
+            }
+            throw new UncheckedIOException("Falha ao persistir ledger; confirmação não concluída.", e);
+        } finally {
+            if (temporario != null) {
+                try {
+                    Files.deleteIfExists(temporario);
+                } catch (IOException e) {
+                    System.err.println("[BLOCKCHAIN] Falha ao remover arquivo temporário: " + e.getMessage());
+                }
+            }
+
+        }
+    }
+
+    private static final class PersistenciaIndeterminada extends UncheckedIOException {
+        private PersistenciaIndeterminada(IOException causa) {
+            super("Ledger substituído, mas sincronização do diretório falhou; resultado incerto.", causa);
         }
     }
 }

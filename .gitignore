@@ -27,3 +27,5 @@ Thumbs.db
 *.idea/
 # --- LOCAL DATA ---
 data/
+/vaijunto-server/data-lab/
+/vaijunto-server/data/

@@ -22,12 +22,13 @@ public class ConsensoService {
     private final String idEmpresaLocal;
     private final PrivateKey chavePrivadaEmpresa;
     private final Blockchain blockchain;
-    private final MonitorPeers monitorPeers;
+    private volatile MonitorPeers monitorPeers;
     private final ClienteConsorcio clienteConsorcio;
     private final Map<String, String> peers;
     private final Wal wal;
     private final Map<Integer, String> votosEmitidos;
     private final Gson gson;
+    private final Object travaPropostas = new Object();
 
     public ConsensoService(String idEmpresaLocal, PrivateKey chavePrivadaEmpresa,
                            Blockchain blockchain, MonitorPeers monitorPeers,
@@ -51,7 +52,17 @@ public class ConsensoService {
      * 3. Coleta votos de aprovação dos peers online (Quórum > 50%)
      * 4. Se aprovado, envia ordem de COMMIT para toda a rede e grava localmente
      */
-    public synchronized boolean proporEConfirmarTransacao(Transacao tx) {
+    public void setMonitorPeers(MonitorPeers monitorPeers) {
+        this.monitorPeers = monitorPeers;
+    }
+
+    public boolean proporEConfirmarTransacao(Transacao tx) {
+        synchronized (travaPropostas) {
+            return proporTransacaoSerializada(tx);
+        }
+    }
+
+    private boolean proporTransacaoSerializada(Transacao tx) {
         // Garante que estamos sincronizados com a rede antes de propor
         sincronizarComRede();
 
@@ -117,11 +128,11 @@ public class ConsensoService {
     /**
      * Chamado quando OUTRO peer propõe um bloco e pede o voto deste servidor.
      */
-    public synchronized boolean avaliarPropostaDePeer(Bloco blocoCandidato) {
+    public boolean avaliarPropostaDePeer(Bloco blocoCandidato) {
         return votarPropostaDePeer(blocoCandidato) != null;
     }
 
-    public synchronized VotoBloco votarPropostaDePeer(Bloco blocoCandidato) {
+    public VotoBloco votarPropostaDePeer(Bloco blocoCandidato) {
         // Verifica se a cadeia local não foi adulterada antes de votar
         if (!blockchain.isCadeiaValida(blockchain.getCadeia())) {
             System.err.println("[CONSENSO] Cadeia local corrompida! Tentando recuperar antes de votar...");
@@ -136,7 +147,7 @@ public class ConsensoService {
     /**
      * Chamado quando OUTRO peer avisa que o bloco atingiu quórum e deve ser commitado.
      */
-    public synchronized boolean receberCommitDePeer(Bloco blocoConfirmado) {
+    public boolean receberCommitDePeer(Bloco blocoConfirmado) {
         if (!blockchain.validarCertificadoQuorum(blocoConfirmado)) {
             return false;
         }
@@ -152,9 +163,17 @@ public class ConsensoService {
      * Consulta os peers online e adota a maior cadeia criptograficamente válida.
      * Rejeita automaticamente cadeias de nós que tiveram o arquivo adulterado!
      */
-    public synchronized void sincronizarComRede() {
-        Set<String> peersAtivos = getPeersAtivosSeguros();
+    public boolean sincronizarComRede() {
+        return sincronizarComPeers(getPeersAtivosSeguros());
+    }
+
+    public void sincronizarComTodosPeers() {
+        sincronizarComPeers(new java.util.HashSet<>(peers.values()));
+    }
+
+    private boolean sincronizarComPeers(Set<String> peersAtivos) {
         Type listType = new TypeToken<List<Bloco>>() {}.getType();
+        boolean atualizada = false;
 
         for (String urlPeer : peersAtivos) {
             try {
@@ -163,39 +182,44 @@ public class ConsensoService {
                     List<Bloco> cadeiaPeer = gson.fromJson(jsonCadeia, listType);
                     if (blockchain.substituirCadeiaSeValida(cadeiaPeer)) {
                         System.out.println("[SINCRONIZACAO] Cadeia atualizada a partir de " + urlPeer + ". Total blocos: " + cadeiaPeer.size());
+                        atualizada = true;
                     }
                 }
-            } catch (Exception e) {
-                System.err.println("[SINCRONIZACAO] Falha ao consultar cadeia de " + urlPeer);
+            } catch (com.google.gson.JsonParseException e) {
+                System.err.println("[SINCRONIZACAO] Cadeia inválida recebida de " + urlPeer + ": " + e.getMessage());
             }
         }
+        return atualizada;
     }
 
     private Set<String> getPeersAtivosSeguros() {
-        if (monitorPeers == null) {
+        MonitorPeers monitor = monitorPeers;
+        if (monitor == null) {
             return Collections.emptySet();
         }
-        Set<String> peers = monitorPeers.getPeersAtivos();
+        Set<String> peers = monitor.getPeersAtivos();
         return peers != null ? peers : Collections.emptySet();
     }
 
     private VotoBloco registrarEVotar(Bloco bloco) {
-        if (bloco == null || !blockchain.validarNovoBloco(bloco)) {
-            return null;
-        }
-        int indice = bloco.getIndice();
-        String hash = bloco.getHashAtual();
-        String hashExistente = votosEmitidos.get(indice);
-        if (hashExistente != null && !hashExistente.equals(hash)) {
-            return null;
-        }
-        if (hashExistente == null) {
-            if (wal != null) {
-                wal.adicionar(Evento.blocoVotoRegistrado(indice, hash));
+        synchronized (votosEmitidos) {
+            if (bloco == null || !blockchain.validarNovoBloco(bloco)) {
+                return null;
             }
-            votosEmitidos.put(indice, hash);
+            int indice = bloco.getIndice();
+            String hash = bloco.getHashAtual();
+            String hashExistente = votosEmitidos.get(indice);
+            if (hashExistente != null && !hashExistente.equals(hash)) {
+                return null;
+            }
+            if (hashExistente == null) {
+                if (wal != null) {
+                    wal.adicionar(Evento.blocoVotoRegistrado(indice, hash));
+                }
+                votosEmitidos.put(indice, hash);
+            }
+            return VotoBloco.assinar(idEmpresaLocal, hash, chavePrivadaEmpresa);
         }
-        return VotoBloco.assinar(idEmpresaLocal, hash, chavePrivadaEmpresa);
     }
 
     private java.security.PublicKey blocoChave(String empresaId) {

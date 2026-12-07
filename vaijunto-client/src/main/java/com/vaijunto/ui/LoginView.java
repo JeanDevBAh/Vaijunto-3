@@ -1,6 +1,7 @@
 package com.vaijunto.ui;
 
 import client.VaiJuntoClient;
+import client.WalletStore;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
 import javafx.scene.control.Alert;
@@ -80,18 +81,39 @@ public class LoginView extends VBox {
 
         ClienteTask.executar(
                 () -> {
-                    // A MESMA instância de VaijuntoClient precisa sobreviver
-                    // além deste método -- por isso ela é criada aqui e
-                    // repassada pra SessaoUsuario, não fechada no final.
+                    char[] senhaCarteira = senha.toCharArray();
+                    WalletStore.Wallet carteira;
+                    try {
+                        carteira = WalletStore.load(login, senhaCarteira);
+                    } finally {
+                        java.util.Arrays.fill(senhaCarteira, '\0');
+                    }
+
                     VaiJuntoClient client = new VaiJuntoClient();
-                    DTOResponse<?> resposta = client.login(login, senha);
-                    return new Object[]{client, resposta};
+                    try {
+                        client.setWalletKeyPair(carteira.keyPair());
+                        DTOResponse<?> resposta = client.login(login, senha, carteira.publicKey());
+                        return new Object[]{client, resposta};
+                    } catch (Exception erro) {
+                        try {
+                            client.close();
+                        } catch (java.io.IOException erroFechamento) {
+                            erro.addSuppressed(erroFechamento);
+                        }
+                        throw erro;
+                    }
                 },
                 resultado -> {
                     VaiJuntoClient client = (VaiJuntoClient) resultado[0];
                     DTOResponse<?> resposta = (DTOResponse<?>) resultado[1];
 
                     if (!resposta.isSucesso()) {
+                        try {
+                            client.close();
+                        } catch (java.io.IOException erro) {
+                            labelStatus.setText("Login recusado; falha ao fechar conexão: " + erro.getMessage());
+                            return;
+                        }
                         labelStatus.setText(resposta.getMensagem());
                         return;
                     }
@@ -103,7 +125,13 @@ public class LoginView extends VBox {
                     SessaoUsuario sessao = new SessaoUsuario(token, login, tipoAssumido, client);
                     RoteadorDashboard.mostrarDashboardCorreto(sessao, navegacao);
                 },
-                erro -> labelStatus.setText("Erro de conexão: " + erro.getMessage())
+                erro -> {
+                    if (erro instanceof java.nio.file.NoSuchFileException) {
+                        labelStatus.setText("Carteira local não encontrada. Cadastre uma carteira neste dispositivo.");
+                    } else {
+                        labelStatus.setText("Falha ao desbloquear a carteira ou conectar: " + erro.getMessage());
+                    }
+                }
         );
     }
 
@@ -119,10 +147,28 @@ public class LoginView extends VBox {
 
         labelStatus.setText("Cadastrando...");
 
-    ClienteTask.<DTOResponse<?>>executar(
+        ClienteTask.<DTOResponse<?>>executar(
                 () -> {
                     try (VaiJuntoClient client = new VaiJuntoClient()) {
-                        return client.cadastro(login, senha, tipo);
+                        char[] senhaCarteira = senha.toCharArray();
+                        try {
+                            WalletStore.Wallet carteira;
+                            boolean carteiraNova = false;
+                            try {
+                                carteira = WalletStore.load(login, senhaCarteira);
+                            } catch (java.nio.file.NoSuchFileException inexistente) {
+                                carteira = WalletStore.generate();
+                                WalletStore.store(login, senhaCarteira, carteira);
+                                carteiraNova = true;
+                            }
+                            DTOResponse<?> resposta = client.cadastro(login, senha, tipo, carteira.publicKey());
+                            if (!resposta.isSucesso() && carteiraNova) {
+                                WalletStore.delete(login);
+                            }
+                            return resposta;
+                        } finally {
+                            java.util.Arrays.fill(senhaCarteira, '\0');
+                        }
                     }
                 },
                 resposta -> {

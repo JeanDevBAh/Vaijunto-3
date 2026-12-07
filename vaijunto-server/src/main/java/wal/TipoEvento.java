@@ -15,6 +15,7 @@ public enum TipoEvento {
     // --- transação distribuída de itinerário (2PC leve) ---
     TX_INICIADA,
     TX_PREPARADA,
+    TX_CONSENSO_PENDENTE,
     TX_COMMIT,
     TX_ABORT,
     TX_COMMIT_CONFIRMADO,

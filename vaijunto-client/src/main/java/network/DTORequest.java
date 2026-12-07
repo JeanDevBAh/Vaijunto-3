@@ -1,6 +1,10 @@
 package network;
 
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
+import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import model.TipoUser;
 
 /**
@@ -34,6 +38,14 @@ public class DTORequest {
     private Integer nota;
     private String descricao;
     private Boolean cancelamentoTardio;
+    private String chavePublica;
+    private String assinatura;
+    private String nonce;
+    private Map<String, Double> destinatariosAutorizados;
+    private Long timestampPartida;
+    private String empresaRecebedora;
+    private Map<String, Map<String, Double>> rateioPorEmpresa;
+    private List<String> trechosAutorizados;
 
     // Construtor vazio (necessário para o Gson desserializar direito)
     public DTORequest() {}
@@ -108,4 +120,85 @@ public class DTORequest {
 
     public Boolean getCancelamentoTardio() { return cancelamentoTardio; }
     public void setCancelamentoTardio(Boolean cancelamentoTardio) { this.cancelamentoTardio = cancelamentoTardio; }
+
+    public String getChavePublica() { return chavePublica; }
+    public void setChavePublica(String chavePublica) { this.chavePublica = chavePublica; }
+
+    public String getAssinatura() { return assinatura; }
+    public void setAssinatura(String assinatura) { this.assinatura = assinatura; }
+
+    public String getNonce() { return nonce; }
+    public void setNonce(String nonce) { this.nonce = nonce; }
+
+    public Map<String, Double> getDestinatariosAutorizados() { return destinatariosAutorizados; }
+    public void setDestinatariosAutorizados(Map<String, Double> destinatariosAutorizados) {
+        this.destinatariosAutorizados = destinatariosAutorizados;
+    }
+    public Long getTimestampPartida() { return timestampPartida; }
+    public void setTimestampPartida(Long timestampPartida) { this.timestampPartida = timestampPartida; }
+    public String getEmpresaRecebedora() { return empresaRecebedora; }
+    public void setEmpresaRecebedora(String empresaRecebedora) { this.empresaRecebedora = empresaRecebedora; }
+    public Map<String, Map<String, Double>> getRateioPorEmpresa() { return rateioPorEmpresa; }
+    public void setRateioPorEmpresa(Map<String, Map<String, Double>> rateioPorEmpresa) {
+        this.rateioPorEmpresa = rateioPorEmpresa;
+    }
+    public List<String> getTrechosAutorizados() { return trechosAutorizados; }
+    public void setTrechosAutorizados(List<String> trechosAutorizados) {
+        this.trechosAutorizados = trechosAutorizados;
+    }
+
+    public static String hashLoginReserva(String nonce, String login) {
+        if (nonce == null || login == null) return null;
+        try {
+            byte[] hash = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest((nonce + "|" + login).getBytes(StandardCharsets.UTF_8));
+            return java.util.HexFormat.of().formatHex(hash);
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 indisponível.", e);
+        }
+    }
+
+    public static String canonicoTrechos(List<String> trechos) {
+        return trechos.stream().map(DTORequest::codificar).collect(java.util.stream.Collectors.joining(","));
+    }
+
+    public String getDadosParaAssinatura() {
+        String dados = String.join("|",
+                codificar(acao), codificar(nonce), codificar(data), codificar(hora),
+                codificar(lista(rota)), codificar(lista(precos)), codificar(idCarona),
+                codificar(origem), codificar(destino), codificar(vagas),
+                codificar(idReserva), codificar(tipoUser), codificar(indiceItinerario),
+                codificar(valor), codificar(idItinerario), codificar(chavePublicaAlvo),
+                codificar(nota), codificar(descricao), codificar(ativaOuNao),
+                codificar(mapa(destinatariosAutorizados)), codificar(timestampPartida));
+        if (empresaRecebedora != null) dados += "|" + codificar(empresaRecebedora);
+        if (rateioPorEmpresa != null) dados += "|" + codificar(mapaAninhado(rateioPorEmpresa));
+        if (trechosAutorizados != null) {
+            dados += "|" + codificar(canonicoTrechos(trechosAutorizados))
+                    + "|" + codificar(hashLoginReserva(nonce, login));
+        }
+        return dados;
+    }
+
+    private static String mapaAninhado(Map<String, Map<String, Double>> valores) {
+        Map<String, Map<String, Double>> ordenado = new TreeMap<>();
+        valores.forEach((empresa, rateio) -> ordenado.put(empresa, new TreeMap<>(rateio)));
+        return ordenado.toString();
+    }
+
+    private static String mapa(Map<String, Double> valores) {
+        return valores == null ? null : new TreeMap<>(valores).toString();
+    }
+
+    private static String lista(List<?> valores) {
+        return valores == null ? null : valores.toString();
+    }
+
+    private static String codificar(Object valor) {
+        if (valor == null) {
+            return "";
+        }
+        return Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(valor.toString().getBytes(StandardCharsets.UTF_8));
+    }
 }

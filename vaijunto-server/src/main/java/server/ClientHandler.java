@@ -10,10 +10,13 @@ import java.time.LocalTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 
 import com.google.gson.JsonSyntaxException;
 
 import controller.GegenciarGeral;
+import crypto.CriptoUtil;
 import model.Carona;
 import model.Cidades;
 import model.Itinerario;
@@ -38,6 +41,9 @@ import network.JsonUtil;
  * utilizando seu índice.
  */
 public class ClientHandler implements Runnable {
+    private static final Set<String> ACOES_ASSINADAS = Set.of(
+            "MUDAR_TIPO_USUARIO", "OFERECER_CARONA", "CANCELAR_CARONA", "RESERVAR",
+            "CANCELAR_RESERVA", "DEPOSITAR", "CONCLUIR_VIAGEM", "AVALIAR", "OCORRENCIA");
     
     private Socket socketCliente;
     private final GegenciarGeral gegenciador;
@@ -102,6 +108,39 @@ public class ClientHandler implements Runnable {
             return new DTOResponse<>(false, "Requisição inválida ou sem ação definida.");
         }
 
+        String acao = request.getAcao().trim().toUpperCase();
+        if (ACOES_ASSINADAS.contains(acao)) {
+            model.Usuario usuario = gegenciador.validarSessao(request.getToken());
+            if (usuario == null || isBlank(request.getNonce()) || isBlank(request.getAssinatura())
+                    || !nonceValido(request.getNonce())) {
+                return new DTOResponse<>(false, "Sessão ou assinatura da carteira inválida.");
+            }
+            boolean assinaturaValida;
+            try {
+                assinaturaValida = CriptoUtil.verificarAssnatura(
+                        request.getDadosParaAssinatura(), request.getAssinatura(),
+                        CriptoUtil.stringParaChavePublica(usuario.getChavePublica()));
+            } catch (RuntimeException e) {
+                assinaturaValida = false;
+            }
+            if (!assinaturaValida) {
+                return new DTOResponse<>(false, "Assinatura da carteira inválida.");
+            }
+            gegenciador.iniciarAutorizacaoUsuario(request);
+            try {
+                return processarAcao(request);
+            } catch (java.io.UncheckedIOException e) {
+                System.err.println("[LEDGER] " + e.getMessage());
+                return new DTOResponse<>(false,
+                        "Falha ao persistir ledger; resultado pode ser incerto. Verifique o nó antes de tentar novamente.");
+            } finally {
+                gegenciador.limparAutorizacaoUsuario();
+            }
+        }
+        return processarAcao(request);
+    }
+
+    private DTOResponse<?> processarAcao(DTORequest request) {
         switch (request.getAcao().trim().toUpperCase()) {
             case "PING":
                 return new DTOResponse<>(true, "Pong! Servidor VaiJunto online.");
@@ -141,8 +180,18 @@ public class ClientHandler implements Runnable {
                 return tratarConsultarCarteira(request);
             case "AUDITAR_LEDGER":
                 return tratarAuditarLedger(request);
+            case "CONCILIAR_MES":
+                return tratarConciliarMes(request);
             default:
                 return new DTOResponse<>(false, "Ação desconhecida: " + request.getAcao());
+        }
+    }
+
+    private static boolean nonceValido(String nonce) {
+        try {
+            return UUID.fromString(nonce).toString().equalsIgnoreCase(nonce);
+        } catch (IllegalArgumentException e) {
+            return false;
         }
     }
 
@@ -156,8 +205,10 @@ public class ClientHandler implements Runnable {
 
 
     private DTOResponse<?> tratarCadastro(DTORequest request){
-        if (isBlank(request.getLogin()) || isBlank(request.getSenha()) || request.getTipoUser() == null) {
-            return new DTOResponse<>(false, "Dados inválidos: Login, senha e tipo de usuário são obrigatórios.");
+        if (isBlank(request.getLogin()) || isBlank(request.getSenha()) || request.getTipoUser() == null
+                || isBlank(request.getChavePublica())) {
+            return new DTOResponse<>(false,
+                    "Dados inválidos: login, senha, tipo de usuário e chave pública da carteira são obrigatórios.");
         }
 
         TipoUser tipoUser;
@@ -167,9 +218,12 @@ public class ClientHandler implements Runnable {
             return new DTOResponse<>(false, "Tipo de usuário inválido. Use MOTORISTA ou PASSAGEIRO.");       
         }
         
-        boolean sucesso = gegenciador.cadastrarUsuario(request.getLogin(), request.getSenha(), request.getTipoUser());
+        boolean sucesso = gegenciador.cadastrarUsuario(request.getLogin(), request.getSenha(),
+                request.getTipoUser(), request.getChavePublica());
         if (sucesso) {
-            return new DTOResponse<>(true, "Usuário cadastrado com sucesso.");
+            return new DTOResponse<>(true, gegenciador.creditoInicialConfirmado(request.getChavePublica())
+                    ? "Usuário cadastrado com sucesso; crédito inicial confirmado."
+                    : "Usuário cadastrado; crédito inicial pendente de consenso e será novamente solicitado.");
         }
         return new DTOResponse<>(false, "Erro: Login já existente.");    
     }
@@ -215,14 +269,18 @@ public class ClientHandler implements Runnable {
     }
 
     private DTOResponse<?> tratarLogin(DTORequest request){
-        if (isBlank(request.getLogin()) || isBlank(request.getSenha())) {
-            return new DTOResponse<>(false, "Login e senha são obrigatórios.");
+        if (isBlank(request.getLogin()) || isBlank(request.getSenha()) || isBlank(request.getChavePublica())) {
+            return new DTOResponse<>(false, "Login, senha e chave pública da carteira são obrigatórios.");
         }
         String token = gegenciador.fazerLogin(request.getLogin(), request.getSenha());
         if (token == null) {
             return new DTOResponse<>(false, "Login ou senha inválidos.");
         }
         model.Usuario usuario = gegenciador.validarSessao(token);
+        if (!request.getChavePublica().equals(usuario.getChavePublica())) {
+            gegenciador.fazerLogout(token);
+            return new DTOResponse<>(false, "A carteira local não corresponde à identidade cadastrada.");
+        }
         Map<String, Object> dados = new java.util.HashMap<>();
         dados.put("token", token);
         dados.put("chavePublica", usuario.getChavePublica());
@@ -308,6 +366,11 @@ private DTOResponse<?> tratarCancelarReserva(DTORequest request) {
         }
 
         boolean sucesso = gegenciador.cancelarViagem(request.getToken(), request.getIdReserva());
+        if (!sucesso && gegenciador.cancelamentoAguardandoDecisao(
+                request.getToken(), request.getIdReserva())) {
+            return new DTOResponse<>(false, "Cancelamento com resultado indeterminado; aguardando decisão de consenso.",
+                    request.getIdReserva());
+        }
         return new DTOResponse<>(sucesso, sucesso
                 ? "Cancelamento registrado; assentos e ledger serão confirmados de forma coordenada."
                 : "Não foi possível cancelar a reserva (reserva, horário ou participante inválido/indisponível).");
@@ -343,6 +406,11 @@ private DTOResponse<?> tratarCancelarReserva(DTORequest request) {
         try {
             String idReserva = gegenciador.reservarViagem(request.getToken(), itinerario);
             if (idReserva == null) {
+                if ("AGUARDANDO_CONSENSO".equals(gegenciador.getStatusTxLocal(request.getNonce()))) {
+                    return new DTOResponse<>(false,
+                            "Resultado indeterminado; assentos preparados e aguardando decisão de consenso.",
+                            request.getNonce());
+                }
                 return new DTOResponse<>(false, "Um ou mais trechos ficaram indisponíveis. Refaça a busca.");
             }
             return new DTOResponse<>(true, "Reserva confirmada com sucesso.", idReserva);
@@ -352,13 +420,7 @@ private DTOResponse<?> tratarCancelarReserva(DTORequest request) {
     }
 
     private DTOResponse<?> tratarDepositar(DTORequest request) {
-        if (isBlank(request.getToken()) || request.getValor() == null || request.getValor() <= 0) {
-            return new DTOResponse<>(false, "Token e valor positivo são obrigatórios.");
-        }
-        boolean sucesso = gegenciador.depositarCreditos(request.getToken(), request.getValor());
-        return new DTOResponse<>(sucesso, sucesso
-                ? "Depósito de " + request.getValor() + " tokens confirmado na blockchain."
-                : "Falha ao registrar depósito (sessão inválida ou consenso recusado).");
+        return new DTOResponse<>(false, "Depósitos estão desabilitados na política de emissão simulada.");
     }
 
     private DTOResponse<?> tratarConcluirViagem(DTORequest request) {
@@ -423,6 +485,24 @@ private DTOResponse<?> tratarCancelarReserva(DTORequest request) {
             return new DTOResponse<>(false, "Informe idItinerario ou chavePublicaAlvo para auditar.");
         }
         return new DTOResponse<>(true, "Histórico auditado diretamente do ledger.", gegenciador.auditarLedger(filtro));
+    }
+
+    private DTOResponse<?> tratarConciliarMes(DTORequest request) {
+        if (isBlank(request.getData())) {
+            return new DTOResponse<>(false, "Informe o mês no formato AAAA-MM.");
+        }
+        java.time.YearMonth mes;
+        try {
+            mes = java.time.YearMonth.parse(request.getData());
+        } catch (java.time.format.DateTimeParseException e) {
+            return new DTOResponse<>(false, "Mês inválido; use AAAA-MM.");
+        }
+        try {
+            return new DTOResponse<>(true, "Conciliação calculada a partir do ledger.",
+                    gegenciador.conciliarMes(mes));
+        } catch (IllegalStateException e) {
+            return new DTOResponse<>(false, e.getMessage());
+        }
     }
 
     private static boolean isBlank(String value) {

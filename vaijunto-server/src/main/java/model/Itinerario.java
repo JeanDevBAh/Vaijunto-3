@@ -3,6 +3,11 @@ package model;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.time.LocalDate;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeParseException;
 /**
  * Representa um caminho completo entre a origem e o destino do passageiro.
  *
@@ -15,6 +20,8 @@ import java.util.List;
 public class Itinerario {
     private final List<Trecho> trechos;
     private final double precoTotal;
+    private final Long timestampPartida;
+    private String empresaRecebedora;
 
     public Itinerario(List<Trecho> trechos) {
         if (trechos == null || trechos.isEmpty()) {
@@ -22,6 +29,22 @@ public class Itinerario {
         }
         this.trechos = new ArrayList<>(trechos);
         this.precoTotal = calcularPrecoTotal();
+        this.timestampPartida = calcularTimestampPartida();
+    }
+
+    private Long calcularTimestampPartida() {
+        Trecho primeiroTrecho = trechos.get(0);
+        try {
+            if (primeiroTrecho.getData() == null || primeiroTrecho.getHora() == null) {
+                return null;
+            }
+            return LocalDateTime.of(
+                    LocalDate.parse(primeiroTrecho.getData()),
+                    LocalTime.parse(primeiroTrecho.getHora()))
+                    .atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+        } catch (DateTimeParseException erro) {
+            return null;
+        }
     }
 
     
@@ -51,6 +74,18 @@ public class Itinerario {
 
     public List<Trecho> getTrechos() {
         return Collections.unmodifiableList(trechos);
+    }
+
+    public Long getTimestampPartida() {
+        return timestampPartida;
+    }
+
+    public String getEmpresaRecebedora() {
+        return empresaRecebedora;
+    }
+
+    public void setEmpresaRecebedora(String empresaRecebedora) {
+        this.empresaRecebedora = empresaRecebedora;
     }
 
     public double getPrecoTotal() {

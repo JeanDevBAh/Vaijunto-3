@@ -67,36 +67,6 @@ public class ClienteConsorcio {
         return lista;
     }
 
-    /** Confirma uma reserva em um peer para um passageiro do consórcio. */
-    public String reservarTrechos(String urlBase, String loginPassageiro, List<TrechoRef> trechos) {
-        if (trechos == null || trechos.isEmpty()) {
-            throw new PeerIndisponivelException("Lista de trechos vazia para reserva distribuída.");
-        }
-        Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("passageiroLogin", loginPassageiro);
-        payload.put("trechos", trechos);
-        String corpo = gson.toJson(payload);
-        String url = urlBase + ServidorApi.PREFIXO + "/reservas";
-        JsonObject json = gson.fromJson(post(url, corpo), JsonObject.class);
-        if (!json.get("sucesso").getAsBoolean()) {
-            throw new PeerIndisponivelException(json.has("mensagem")
-                    ? json.get("mensagem").getAsString()
-                    : "Reserva distribuída recusada pelo peer");
-        }
-        return json.get("idReserva").getAsString();
-    }
-
-    /** Cancela uma reserva distribuída em um peer. */
-    public boolean cancelarReserva(String urlBase, String loginPassageiro, String idReserva) {
-        Map<String, Object> payload = new LinkedHashMap<>();
-        payload.put("passageiroLogin", loginPassageiro);
-        payload.put("idReserva", idReserva);
-        String corpo = gson.toJson(payload);
-        String url = urlBase + ServidorApi.PREFIXO + "/reservas/cancelar";
-        JsonObject json = gson.fromJson(post(url, corpo), JsonObject.class);
-        return json.has("sucesso") && json.get("sucesso").getAsBoolean();
-    }
-
     public boolean prepararCancelamento(String urlBase, String cancelamentoId,
                                         String loginPassageiro, String idReserva) {
         return comandoCancelamento(urlBase, "preparar", cancelamentoId, loginPassageiro, idReserva);
@@ -123,18 +93,6 @@ public class ClienteConsorcio {
         String url = urlBase + ServidorApi.PREFIXO + "/reservas/cancelar/" + acao;
         JsonObject json = gson.fromJson(post(url, gson.toJson(payload)), JsonObject.class);
         return json.has("sucesso") && json.get("sucesso").getAsBoolean();
-    }
-
-    /** Consulta o estado de uma reserva remota. */
-    public String consultarStatusReserva(String urlBase, String idReserva, String loginPassageiro) {
-        String url = urlBase + ServidorApi.PREFIXO + "/reservas/estado?idReserva="
-                + URLEncoder.encode(idReserva, StandardCharsets.UTF_8)
-                + "&login=" + URLEncoder.encode(loginPassageiro, StandardCharsets.UTF_8);
-        JsonObject json = gson.fromJson(get(url), JsonObject.class);
-        if (json.has("status")) {
-            return json.get("status").getAsString();
-        }
-        return "INEXISTENTE";
     }
 
     public boolean prepararTx(String urlBase, String txId, String login, List<TrechoRef> trechos, long ttlMs) {
@@ -287,7 +245,13 @@ public class ClienteConsorcio {
             if (response.statusCode() == 200) {
                 return response.body();
             }
-        } catch (Exception ignored) {}
+            System.err.println("[SINCRONIZACAO] Peer " + baseUrl + " respondeu HTTP " + response.statusCode());
+        } catch (IOException e) {
+            System.err.println("[SINCRONIZACAO] Falha de comunicação com " + baseUrl + ": " + e.getMessage());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            System.err.println("[SINCRONIZACAO] Consulta interrompida para " + baseUrl);
+        }
         return null;
     }
 }

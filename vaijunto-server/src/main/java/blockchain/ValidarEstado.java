@@ -7,6 +7,8 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.TreeMap;
+import java.math.BigDecimal;
 
 public class ValidarEstado {
     //Estado reconstruido a partir de blocos confirmados
@@ -20,6 +22,8 @@ public class ValidarEstado {
     private final Set<String> emissoresAutorizados = new HashSet<>();
     private final Map<String, EscrowRegistro> escrowsPreparados = new HashMap<>();
     private final Set<String> idsTransacoes = new HashSet<>();
+    private final Set<String> carteirasComCreditoInicial = new HashSet<>();
+    private boolean politicaEmissaoAtivada;
 
     public ValidarEstado() {
     }
@@ -42,6 +46,8 @@ public class ValidarEstado {
         origem.ocorrenciasUsuarios.forEach((usuario, ocorrencias) ->
                 ocorrenciasUsuarios.put(usuario, new ArrayList<>(ocorrencias)));
         idsTransacoes.addAll(origem.idsTransacoes);
+        carteirasComCreditoInicial.addAll(origem.carteirasComCreditoInicial);
+        politicaEmissaoAtivada = origem.politicaEmissaoAtivada;
     }
 
     //estrutura auxiliar interna para controlar o dinheiro de cada itinerarrio
@@ -50,6 +56,8 @@ public class ValidarEstado {
         public Double valorTotal;
         public Map<String, Double> divisaoMotoristas; // chavePubMotorista -> valor do trecho
         public long timestampViagem; //usado para regras de cancelamento
+        public String empresaRecebedora;
+        public Map<String, Map<String, Double>> rateioPorEmpresa;
         
         public EscrowRegistro(String passageiro, double valorTotal, Map<String, Double> divisaoMotoristas, long timestampViagem){
             this.passageiro = passageiro;
@@ -69,6 +77,8 @@ public class ValidarEstado {
         notasUsuarios.clear();
         ocorrenciasUsuarios.clear();
         idsTransacoes.clear();
+        carteirasComCreditoInicial.clear();
+        politicaEmissaoAtivada = false;
 
         for (Bloco bloco : cadeia){
             for (Transacao tx : bloco.getTransacoes()){
@@ -129,6 +139,10 @@ public class ValidarEstado {
                 || !tx.isAssinaturaValida()){
             return false; //rejeita imedfiatamente se a assinatura for invalida
         }
+        if ((tx.getTipo() != TipoTransacao.ESCROW_LOCK && tx.getRateioPorEmpresa() != null)
+                || (tx.getTipo() != TipoTransacao.DEPOSITO && tx.getPoliticaEmissao() != null)
+                || (tx.getTipo() != TipoTransacao.ESCROW_RELEASE && tx.getTipo() != TipoTransacao.CANCELAMENTO
+                        && tx.getLancamentos() != null)) return false;
 
         switch (tx.getTipo()) {
             case DEPOSITO:
@@ -139,9 +153,15 @@ public class ValidarEstado {
                 String conta = tx.getDestinatarios().keySet().iterator().next();
                 return emissoresAutorizados.contains(tx.getRemetente())
                         && conta != null && !conta.isBlank()
+                        && emissaoValida(tx, conta, valorDep)
                         && Double.isFinite(saldosDisponiveis.getOrDefault(conta, 0.0) + valorDep);
                 
             case ESCROW_LOCK:
+                if (tx.getEmpresaRecebedora() != null
+                        && (!emissoresAutorizados.contains(tx.getEmpresaRecebedora())
+                                || tx.getAssinaturaEmpresa() == null)) return false;
+                if (tx.getRateioPorEmpresa() != null
+                        && (tx.getEmpresaRecebedora() == null || !rateioPorEmpresaValido(tx))) return false;
                 // Verifica se o itinerário já não foi bloqueado
                 if (tx.getIdItinerario() == null || tx.getIdItinerario().isBlank()
                     || escrowsAtivos.containsKey(tx.getIdItinerario())
@@ -172,16 +192,23 @@ public class ValidarEstado {
 
             case ESCROW_RELEASE:
                 EscrowRegistro escrow = escrowsAtivos.get(tx.getIdItinerario());
-                if (escrow == null || !escrow.passageiro.equals(tx.getRemetente())) return false;
+                if (escrow == null || !escrow.passageiro.equals(tx.getRemetente())
+                        || escrow.timestampViagem == Long.MAX_VALUE
+                        || tx.getTimestamp() < escrow.timestampViagem
+                        || System.currentTimeMillis() < escrow.timestampViagem) return false;
 
                 // Garante que todos os motoristas do itinerário recebam exatamente suas partes (split atômico)
-                return tx.getDestinatarios().equals(escrow.divisaoMotoristas)
+                return java.util.Objects.equals(tx.getEmpresaRecebedora(), escrow.empresaRecebedora)
+                        && tx.getDestinatarios().equals(escrow.divisaoMotoristas)
+                        && lancamentosValidos(tx, escrow)
                         && pagamentosSemOverflow(tx.getDestinatarios());
             case CANCELAMENTO:
                 EscrowRegistro escrowCancelado = escrowsAtivos.get(tx.getIdItinerario());
                 return escrowCancelado != null
                         && escrowCancelado.passageiro.equals(tx.getRemetente())
+                        && java.util.Objects.equals(tx.getEmpresaRecebedora(), escrowCancelado.empresaRecebedora)
                         && validarRateioCancelamento(tx, escrowCancelado)
+                        && lancamentosValidos(tx, escrowCancelado)
                         && pagamentosSemOverflow(tx.getDestinatarios());
             case AVALIACAO:
                 if (tx.getIdItinerario() == null || tx.getIdItinerario().isBlank()
@@ -213,6 +240,10 @@ public class ValidarEstado {
             idsTransacoes.add(tx.getId());
             switch (tx.getTipo()) {
                 case DEPOSITO:
+                    if ("Crédito inicial ao cadastrar".equals(tx.getDescricao())) {
+                        carteirasComCreditoInicial.addAll(tx.getDestinatarios().keySet());
+                    }
+                    if (tx.getPoliticaEmissao() != null) politicaEmissaoAtivada = true;
                     tx.getDestinatarios().forEach((conta, valor) ->
                             saldosDisponiveis.put(conta, saldosDisponiveis.getOrDefault(conta, 0.0) + valor));
                     break;
@@ -225,15 +256,15 @@ public class ValidarEstado {
                             tx.getRemetente(), totalBloqueado, new HashMap<>(tx.getDestinatarios()),
                             tx.getInicioViagemEm() == null ? Long.MAX_VALUE : tx.getInicioViagemEm()
                     ));
+                    escrowsAtivos.get(tx.getIdItinerario()).empresaRecebedora = tx.getEmpresaRecebedora();
+                    escrowsAtivos.get(tx.getIdItinerario()).rateioPorEmpresa = copiarRateio(tx.getRateioPorEmpresa());
                     escrowsPreparados.remove(tx.getIdItinerario());
                     break;
 
                 case ESCROW_RELEASE:
                     EscrowRegistro reg = escrowsAtivos.remove(tx.getIdItinerario());
                     if (reg != null) {
-                        // Distribui o valor para cada motorista envolvido nos trechos
-                        reg.divisaoMotoristas.forEach((motorista, valorTrecho) ->
-                                saldosDisponiveis.put(motorista, saldosDisponiveis.getOrDefault(motorista, 0.0) + valorTrecho));
+                        aplicarPagamentos(tx, reg);
                         itinerariosFinalizados.add(tx.getIdItinerario());
                     }
                     break;
@@ -242,9 +273,7 @@ public class ValidarEstado {
                     EscrowRegistro regCancel = escrowsAtivos.remove(tx.getIdItinerario());
                     if (regCancel != null) {
                         escrowsPreparados.remove(tx.getIdItinerario());
-                        // Os destinatários da transação de cancelamento já contêm o rateio acordado (estorno passageiro + eventual multa motoristas)
-                        tx.getDestinatarios().forEach((conta, valor) ->
-                                saldosDisponiveis.put(conta, saldosDisponiveis.getOrDefault(conta, 0.0) + valor));
+                        aplicarPagamentos(tx, regCancel);
                         itinerariosFinalizados.add(tx.getIdItinerario());
                         itinerariosCancelados.add(tx.getIdItinerario());
                     }
@@ -271,6 +300,20 @@ public class ValidarEstado {
                 .mapToDouble(e -> e.valorTotal)
                 .sum();
         return saldosDisponiveis.getOrDefault(chavePublica, 0.0) - reservado;
+    }
+
+    public synchronized boolean possuiCreditoInicial(String chavePublica) {
+        return carteirasComCreditoInicial.contains(chavePublica);
+    }
+
+    private boolean emissaoValida(Transacao tx, String conta, double valor) {
+        String politica = tx.getPoliticaEmissao();
+        if (politica == null) return !politicaEmissaoAtivada;
+        return Transacao.EMISSAO_INICIAL_SIMULADA.equals(politica)
+                && "Crédito inicial ao cadastrar".equals(tx.getDescricao())
+                && Double.compare(valor, 1000.0) == 0
+                && tx.getAssinaturaAutorizacao() == null
+                && !carteirasComCreditoInicial.contains(conta);
     }
 
     public synchronized double getSaldoBloqueado(String chavePublica) {
@@ -388,10 +431,81 @@ public class ValidarEstado {
         return Double.isFinite(atual) && Math.abs(atual - esperado) <= Math.max(1e-9, Math.abs(esperado) * 1e-9);
     }
 
+    private boolean rateioPorEmpresaValido(Transacao tx) {
+        Map<String, Map<String, Double>> rateio = tx.getRateioPorEmpresa();
+        if (rateio.isEmpty()) return false;
+        Map<String, Double> totais = new TreeMap<>();
+        for (Map.Entry<String, Map<String, Double>> entrada : rateio.entrySet()) {
+            if (!emissoresAutorizados.contains(entrada.getKey())
+                    || !Double.isFinite(somarValoresPositivos(entrada.getValue()))) return false;
+            entrada.getValue().forEach((motorista, valor) -> totais.merge(motorista, valor, Double::sum));
+        }
+        if (!totais.keySet().equals(tx.getDestinatarios().keySet())) return false;
+        return totais.entrySet().stream().allMatch(e -> quaseIgual(e.getValue(), tx.getDestinatarios().get(e.getKey())));
+    }
+
+    public static List<Lancamento> criarLancamentos(Transacao tx, EscrowRegistro escrow) {
+        if (escrow.rateioPorEmpresa == null) return null;
+        String contaEscrow = "escrow:" + tx.getIdItinerario();
+        Map<String, Double> pagamentos = new TreeMap<>(tx.getDestinatarios());
+        List<Lancamento> resultado = new ArrayList<>();
+        Double estorno = pagamentos.remove(escrow.passageiro);
+        if (estorno != null && estorno > 0) {
+            resultado.add(new Lancamento(contaEscrow, escrow.passageiro, BigDecimal.valueOf(estorno)));
+        }
+        BigDecimal total = pagamentos.values().stream().map(BigDecimal::valueOf)
+                .reduce(BigDecimal.ZERO, BigDecimal::add);
+        if (total.signum() > 0) {
+            resultado.add(new Lancamento(contaEscrow, escrow.empresaRecebedora, total));
+            pagamentos.forEach((motorista, valor) -> {
+                if (valor > 0) resultado.add(new Lancamento(
+                        escrow.empresaRecebedora, motorista, BigDecimal.valueOf(valor)));
+            });
+        }
+        return resultado;
+    }
+
+    private boolean lancamentosValidos(Transacao tx, EscrowRegistro escrow) {
+        return java.util.Objects.equals(tx.getLancamentos(), criarLancamentos(tx, escrow));
+    }
+
+    private void aplicarPagamentos(Transacao tx, EscrowRegistro escrow) {
+        if (escrow.rateioPorEmpresa == null) {
+            tx.getDestinatarios().forEach((conta, valor) ->
+                    saldosDisponiveis.put(conta, saldosDisponiveis.getOrDefault(conta, 0.0) + valor));
+            return;
+        }
+        Map<String, BigDecimal> movimentos = new HashMap<>();
+        String contaEscrow = "escrow:" + tx.getIdItinerario();
+        for (Lancamento lancamento : tx.getLancamentos()) {
+            if (!contaEscrow.equals(lancamento.origem())) {
+                movimentos.merge(lancamento.origem(), lancamento.valor().negate(), BigDecimal::add);
+            }
+            movimentos.merge(lancamento.destino(), lancamento.valor(), BigDecimal::add);
+        }
+        movimentos.forEach((conta, valor) -> {
+            if (valor.signum() != 0) {
+                saldosDisponiveis.put(conta, saldosDisponiveis.getOrDefault(conta, 0.0) + valor.doubleValue());
+            }
+        });
+    }
+
+    private static Map<String, Map<String, Double>> copiarRateio(Map<String, Map<String, Double>> rateio) {
+        if (rateio == null) return null;
+        Map<String, Map<String, Double>> copia = new TreeMap<>();
+        rateio.forEach((empresa, valores) -> copia.put(empresa, new TreeMap<>(valores)));
+        return copia;
+    }
+
     private static Map<String, EscrowRegistro> copiarEscrows(Map<String, EscrowRegistro> escrows) {
         Map<String, EscrowRegistro> copia = new HashMap<>();
-        escrows.forEach((id, escrow) -> copia.put(id, new EscrowRegistro(
-                escrow.passageiro, escrow.valorTotal, new HashMap<>(escrow.divisaoMotoristas), escrow.timestampViagem)));
+        escrows.forEach((id, escrow) -> {
+            EscrowRegistro registro = new EscrowRegistro(
+                    escrow.passageiro, escrow.valorTotal, new HashMap<>(escrow.divisaoMotoristas), escrow.timestampViagem);
+            registro.empresaRecebedora = escrow.empresaRecebedora;
+            registro.rateioPorEmpresa = copiarRateio(escrow.rateioPorEmpresa);
+            copia.put(id, registro);
+        });
         return copia;
     }
     

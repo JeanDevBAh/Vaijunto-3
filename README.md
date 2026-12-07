@@ -25,7 +25,7 @@ Cada empresa opera sua própria aplicação de servidor, gerenciando exclusivame
 
 ### Componentes Chave:
 
-* **`vaijunto-client`**: Aplicação cliente (GUI JavaFX e simulador headless). Conecta-se exclusivamente ao servidor TCP da sua empresa de origem; os dashboards permitem consultar carteira e ledger, depositar créditos, concluir viagens, avaliar e registrar ocorrências.
+* **`vaijunto-client`**: Aplicação cliente (GUI JavaFX e simulador headless). Conecta-se exclusivamente ao servidor TCP da sua empresa de origem; os dashboards permitem consultar carteira e ledger, declarar a conclusão de viagens, avaliar e registrar ocorrências.
 * **`vaijunto-server`**: Nó autônomo do consórcio. Contém os serviços de negócio, barramento TCP local para clientes, API REST para *peers*, motor de busca em grafo, gerenciador de locks e log de persistência WAL.
 
 ---
@@ -36,8 +36,9 @@ Cada empresa opera sua própria aplicação de servidor, gerenciando exclusivame
    * Algoritmo DFS (Busca em Profundidade) que combina trechos de caronas locais com trechos descobertos via chamadas REST (`GET /api/caronas/origem-destino`) nos *peers* ativos.
 
 2. **Atomicidade Distribuída: Protocolo 2PC (`ReservaService.java` & `ClienteConsorcio.java`)**:
-   * **Fase 1 (Prepare)**: Solicita a reserva temporária/bloqueio dos assentos aos servidores parceiros.
-   * **Fase 2 (Commit / Rollback)**: Se todos aprovarem, efetiva a confirmação (`/confirmar`). Caso qualquer parceiro recuse ou caia, dispara a mensagem de cancelamento (`/cancelar`) para todos os trechos previamente bloqueados.
+   * **Prepare**: Reserva temporariamente os assentos nos participantes e retém o saldo.
+   * **Decisão**: O `ESCROW_LOCK` confirmado no ledger autoriza o commit; participantes verificam o certificado e a correspondência com o prepare. Decisões e notificações pendentes são registradas no WAL.
+   * A atomicidade ainda tem limitações sob partições e concorrência; consulte o README do servidor.
 
 3. **Exclusão Mútua & Precedência (`CaronaService.java`)**:
    * Controle estrito de concorrência local por travas (`ReentrantLock` / `synchronized`) no nó dono do trecho. A ordenação de chegada no nó validador desempata disputas simultâneas em relógios desincronizados.
@@ -46,13 +47,14 @@ Cada empresa opera sua própria aplicação de servidor, gerenciando exclusivame
    * Ordenação determinística na requisição de recursos e uso de *timeouts* curtos de conexão HTTP em `ClienteConsorcio.java`.
 
 5. **Tolerância a Falhas & Monitoramento (`MonitorPeers.java`)**:
-   * *Heartbeat* periódico entre instâncias para detectar nós *down* e desviar rotas indisponíveis.
+   * *Heartbeat* periódico detecta nós indisponíveis; a cadeia também é sincronizada periodicamente a partir de peers ativos.
+   * Em três membros, dois votos confirmam um bloco e um voto não basta. Porém propostas sem quórum ou concorrentes podem deixar votos persistidos que bloqueiam novas propostas naquela altura, mesmo após o retorno dos nós. Não há garantia de recuperação automática desse bloqueio.
 
 6. **Persistência e Recuperação via WAL (`Wal.java`)**:
-   * Registro sequencial em disco (`wal.log`) de todas as etapas de transação (`PREPARAR`, `CONFIRMAR`, `CANCELAR`). No *startup*, o servidor lê o log e limpa transações pendentes/órfãs, deixando o estado consistente.
+   * Registro em disco (`wal.log`) das decisões e notificações pendentes; no *startup*, o servidor reconstrói o estado e tenta reenviar notificações pendentes.
 
 7. **Operações do Problema 3 na interface JavaFX**:
-   * Os dashboards de passageiro e motorista expõem as operações de carteira, depósito, conclusão da viagem, avaliação, ocorrência e consulta filtrada do ledger oferecidas pelo servidor.
+   * Os dashboards expõem carteira, declaração de conclusão, avaliação, ocorrência e consulta filtrada do ledger. Depósitos adicionais estão desabilitados.
    * Cada trecho do itinerário informa o login do motorista e a empresa responsável; o passageiro também pode selecionar o motorista envolvido para direcionar avaliações e ocorrências.
 
 ---
@@ -79,13 +81,9 @@ A API REST do **VaiJunto 2.0** permite a comunicação inter-servidores (*peer-t
 | :---: | :--- | :--- | :--- | :--- |
 | **`GET`** | `/api/v1/saude` | Health-check e identificação do nó | Monitoramento ativo (*Heartbeat*) | `200`, `405` |
 | **`GET`** | `/api/v1/trechos` | Consulta trechos com vagas em uma data | Descoberta distribuída em Grafo P2P | `200`, `400`, `405` |
-| **`POST`** | `/api/v1/reservas` | Solicita e confirma reserva direta | Execução de reserva remota | `200`, `400`, `409` |
-| **`POST`** | `/api/v1/reservas/cancelar` | Cancela uma reserva existente de usuário | Liberação de assentos / Rollback | `200`, `400`, `405` |
-| **`GET`** | `/api/v1/reservas/estado` | Consulta o status de uma reserva por ID | Auditoria de estado do nó | `200`, `400`, `405` |
 | **`POST`** | `/api/v1/tx/{txId}/prepare` | **Fase 1 do 2PC**: Reserva temporária de assentos | Voto *Prepare* com retenção por TTL | `200`, `400`, `401`, `409` |
 | **`POST`** | `/api/v1/tx/{txId}/commit` | **Fase 2 do 2PC**: Efetiva a reserva temporária | *Global Commit* (Efetivação atômica) | `200`, `401`, `409` |
 | **`POST`** | `/api/v1/tx/{txId}/abort` | **Fase 2 do 2PC**: Cancela o bloqueio e libera vagas | *Global Abort* (Desfazimento) | `200`, `401`, `409` |
-| **`GET`** | `/api/v1/tx/{txId}/estado` | Consulta o estado transacional local | Resolução de incertezas e reconciliação | `200`, `401` |
 
 ---
 
@@ -215,65 +213,12 @@ Cancela a retenção temporária do assento em caso de desistência ou recusa de
 
 ---
 
-### 6. Consulta do Estado Transacional
-Permite a auditoria e a resolução de incertezas de outros nós em relação ao estado de uma transação.
+### 6. Reservas distribuídas
+Reservas e cancelamentos são processados somente pelo fluxo de transação distribuída e pelo ledger. Os endpoints diretos `/api/v1/reservas` e `/api/v1/reservas/cancelar` foram removidos para impedir personificação de passageiros e cancelamentos fora do fluxo financeiro.
 
-- **Endpoint:** `GET /api/v1/tx/{txId}/estado`
-- **Cabeçalho:** `X-Consorcio-Token: <token>`
-- **Resposta de Sucesso (`200 OK`):**
-  ```json
-  {
-    "txId": "7a3b8c9d-1234-5678-90ab-cdef12345678",
-    "estado": "PREPARADA",
-    "empresaId": "EMPRESA_A"
-  }
-  ```
+As operações sensíveis são assinadas pela carteira local do passageiro. Somente ele pode declarar a conclusão e autorizar o release após o horário de partida assinado; isso não comprova chegada física.
 
----
-
-### 7. Gestão Direta de Reservas Remotas
-Usado para criação ou cancelamento direto de reservas entre nós do consórcio fora do fluxo de transação distribuída multi-trecho.
-
-#### **Efetuar Reserva Direta:**
-- **Endpoint:** `POST /api/v1/reservas`
-- **Corpo da Requisição (JSON):**
-  ```json
-  {
-    "passageiroLogin": "passageiro_123",
-    "trechos": [
-      {
-        "caronaId": "550e8400-e29b-41d4-a716-446655440000",
-        "origem": "VALENTINE",
-        "destino": "RHODES"
-      }
-    ]
-  }
-  ```
-- **Resposta de Sucesso (`200 OK`):**
-  ```json
-  {
-    "sucesso": true,
-    "idReserva": "reserva-uuid-456",
-    "mensagem": "Reserva confirmada no peer."
-  }
-  ```
-
-#### **Cancelar Reserva Remota:**
-- **Endpoint:** `POST /api/v1/reservas/cancelar`
-- **Corpo da Requisição (JSON):**
-  ```json
-  {
-    "passageiroLogin": "passageiro_123",
-    "idReserva": "reserva-uuid-456"
-  }
-  ```
-- **Resposta de Sucesso (`200 OK`):**
-  ```json
-  {
-    "sucesso": true,
-    "mensagem": "Reserva cancelada no peer."
-  }
-  ```
+A emissão é uma simulação sem lastro: uma única emissão inicial de 1.000 créditos por chave pública de carteira, assinada pela empresa, sem depósitos adicionais. Uma pessoa pode criar várias carteiras; o sistema não impede isso. Se faltar quórum, o cadastro permanece e o crédito fica pendente, com retentativas que podem ficar bloqueadas pela limitação de consenso descrita acima. Emissões iniciais antigas reconhecidas são preservadas; depósitos legados anteriores à ativação permanecem no histórico. Atualize todos os nós em conjunto: versões anteriores não impõem a nova política.
 
 ---
 
@@ -364,9 +309,14 @@ Ou diretamente via Docker Compose:
 
 ```bash
 cd vaijunto-server
+./provision-consorcio-keys.sh data-lab
 docker-compose -f docker-compose.lab.yml up --build
 
 ```
+
+O provisionamento cria uma chave aleatória por empresa e o roster público compartilhado; as chaves privadas ficam nos diretórios persistentes de dados, com permissão restrita. Não copie nem versione `company-private.pk8`. As carteiras de usuários são geradas no cliente e armazenadas cifradas localmente em `~/.vaijunto/wallets`; o servidor recebe somente a chave pública.
+
+O estado anterior foi preservado em `vaijunto-server/archive/legacy-state-2026-12-07/`. O ambiente `vaijunto-server/data-lab/` atual usa chaves novas e inicia um ledger vazio; não copie WALs antigos para ele, pois cadastros legados não contêm a chave pública da carteira.
 
 ---
 

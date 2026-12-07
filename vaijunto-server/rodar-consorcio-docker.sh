@@ -3,6 +3,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 mkdir -p data-lab/empresa_a data-lab/empresa_b data-lab/empresa_c
+./provision-consorcio-keys.sh data-lab
 
 docker compose -f docker-compose.lab.yml up --build -d
 

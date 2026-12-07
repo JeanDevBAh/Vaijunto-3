@@ -1,7 +1,6 @@
 package controller;
 
 import crypto.CriptoUtil;
-import java.security.KeyPair;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
@@ -26,18 +25,16 @@ public class UserService {
         this.wal = wal;
     }
 
-    private void atribuirChavesCriptograficas(Usuario u) {
-        KeyPair par = CriptoUtil.gerarParDeChavesDeterministico(u.getId() + "|" + u.getLogin());
-        u.setChavePublica(CriptoUtil.chaveParaString(par.getPublic()));
-        u.setChavePrivada(CriptoUtil.chaveParaString(par.getPrivate()));
-    }
-
     // ---------- replay (usado só na recuperação; NÃO grava no log) ----------
 
     public void aplicarCadastro(Evento e) {
+        if (e.chavePublica == null || e.chavePublica.isBlank()) {
+            throw new IllegalStateException(
+                    "Cadastro antigo sem chave pública; arquive o WAL antigo e crie um ledger novo.");
+        }
         TipoUser tipo = e.tipoUser == null ? null : TipoUser.valueOf(e.tipoUser);
         Usuario u = new Usuario(e.login, e.senha, e.usuarioId, tipo);
-        atribuirChavesCriptograficas(u);
+        u.setChavePublica(e.chavePublica);
         usuarios.put(e.login, u);
     }
 
@@ -52,14 +49,27 @@ public class UserService {
         return login == null ? null : usuarios.get(login);
     }
 
+    public java.util.List<Usuario> listarUsuarios() {
+        return java.util.List.copyOf(usuarios.values());
+    }
+
     // ---------- operações normais: validar -> registrar no log -> aplicar ----------
 
-    public synchronized boolean cadastrarUsuario(String login, String senha, TipoUser tipo) {
+    public synchronized boolean cadastrarUsuario(String login, String senha, TipoUser tipo, String chavePublica) {
         if (usuarios.containsKey(login)) {
             return false;
         }
+        if (login == null || login.isBlank() || senha == null || senha.isBlank()
+                || tipo == null || chavePublica == null || chavePublica.isBlank()) {
+            return false;
+        }
+        try {
+            CriptoUtil.stringParaChavePublica(chavePublica);
+        } catch (RuntimeException e) {
+            return false;
+        }
         Usuario newUser = new Usuario(login, senha, tipo); // o id (UUID) é gerado aqui
-        atribuirChavesCriptograficas(newUser);
+        newUser.setChavePublica(chavePublica);
         if (wal != null) {
             wal.adicionar(Evento.usuarioCadastrado(newUser));
         }

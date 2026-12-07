@@ -83,6 +83,7 @@ public class ReservaService {
         if (reservas.containsKey(e.id)) {
             return;
         }
+        abortarTx(e.id);
         List<Trecho> trechos = new ArrayList<>();
         for (Evento.TrechoRef ref : e.trechos) {
             Trecho t = caronaService.buscarTrecho(
@@ -148,10 +149,13 @@ public class ReservaService {
         }
         synchronized (this) {
             if (reservas.containsKey(txId)) {
-                return reservas.get(txId).isAtiva();
+                return correspondePreparacao(txId, login, trechos);
             }
             if (holds.containsKey(txId)) {
-                return true;
+                TxHold existente = holds.get(txId);
+                return java.util.Objects.equals(existente.login, login)
+                        && existente.trechos.stream().map(Trecho::getTrechoId).sorted().toList()
+                                .equals(trechos.stream().map(Trecho::getTrechoId).sorted().toList());
             }
             for (Trecho trecho : trechos) {
                 if (trecho == null || trecho.getLugaresDisponiveis() <= 0) {
@@ -223,6 +227,28 @@ public class ReservaService {
             return false;
         }
         return reservas.values().stream().anyMatch(r -> r.getId().equals(idReserva));
+    }
+
+    public record DadosPreparacao(String login, List<String> trechos, boolean confirmada) {}
+
+    public synchronized boolean correspondePreparacao(String txId, String login, List<Trecho> trechos) {
+        DadosPreparacao atual = dadosPreparacao(txId);
+        return atual != null && java.util.Objects.equals(atual.login(), login)
+                && atual.trechos().equals(trechos.stream().map(Trecho::getTrechoId).sorted().toList());
+    }
+
+    public synchronized DadosPreparacao dadosPreparacao(String txId) {
+        TxHold hold = holds.get(txId);
+        if (hold != null) {
+            return new DadosPreparacao(hold.login,
+                    hold.trechos.stream().map(Trecho::getTrechoId).sorted().toList(), false);
+        }
+        Reserva reserva = reservas.get(txId);
+        if (reserva != null && reserva.isAtiva()) {
+            return new DadosPreparacao(reserva.getLoginPassageiro(),
+                    reserva.getTrechos().stream().map(Trecho::getTrechoId).sorted().toList(), true);
+        }
+        return null;
     }
 
     public List<Reserva> listarReservas() {

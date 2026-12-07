@@ -1,6 +1,7 @@
 package com.vaijunto;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
@@ -10,9 +11,12 @@ import java.io.InputStreamReader;
 import java.io.PrintWriter;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.security.KeyPair;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -25,6 +29,7 @@ import org.junit.Test;
 
 import model.Cidades;
 import model.TipoUser;
+import crypto.CriptoUtil;
 import network.DTORequest;
 import network.DTOResponse;
 import network.JsonUtil;
@@ -106,6 +111,21 @@ public class ConcorrenciaTest {
     }
 
     @Test
+    public void depositoSolicitadoPeloUsuarioERecusado() throws Exception {
+        try (ClienteDeTeste client = novoCliente()) {
+            assertTrue(client.cadastro("sem-deposito", "senha", TipoUser.PASSAGEIRO).isSucesso());
+            String token = fazerLogin(client, "sem-deposito");
+            DTORequest pedido = new DTORequest();
+            pedido.setAcao("DEPOSITAR");
+            pedido.setToken(token);
+            pedido.setValor(25.0);
+            DTOResponse<?> resposta = client.enviar(pedido);
+            assertFalse(resposta.isSucesso());
+            assertTrue(resposta.getMensagem().contains("desabilitados"));
+        }
+    }
+
+    @Test
     public void deveReservarTrechoDeOutraEmpresa() throws Exception {
         ServerSocket socketPeer = new ServerSocket(0);
         int portaPeer = socketPeer.getLocalPort();
@@ -119,22 +139,32 @@ public class ConcorrenciaTest {
         peersLocal.put("EMPRESA_B", "http://127.0.0.1:" + portaPeer);
         peersPeer.put("EMPRESA_A", "http://127.0.0.1:" + portaLocal);
         java.nio.file.Path dataDir = java.nio.file.Files.createTempDirectory("vaijunto-peer-reservation");
+        KeyPair empresaA = CriptoUtil.gerarParDeChaves();
+        KeyPair empresaB = CriptoUtil.gerarParDeChaves();
+        Map<String, java.security.PublicKey> roster = Map.of(
+                "EMPRESA_A", empresaA.getPublic(), "EMPRESA_B", empresaB.getPublic());
         controller.GegenciarGeral peer = new controller.GegenciarGeral(null, "EMPRESA_B", peersPeer,
-                dataDir.resolve("ledger-b.json").toString());
+                dataDir.resolve("ledger-b.json").toString(), empresaB, roster);
         controller.GegenciarGeral local = new controller.GegenciarGeral(null, "EMPRESA_A", peersLocal,
-                dataDir.resolve("ledger-a.json").toString());
+                dataDir.resolve("ledger-a.json").toString(), empresaA, roster);
         api.ServidorApi apiLocal = new api.ServidorApi(portaLocal, "EMPRESA_A", "vaijunto-local-token", local);
         api.ServidorApi apiPeer = new api.ServidorApi(portaPeer, "EMPRESA_B", "vaijunto-local-token", peer);
         apiLocal.iniciar();
         apiPeer.iniciar();
 
         try {
-            assertTrue(local.cadastrarUsuario("passageiro-distribuido", "senha", TipoUser.PASSAGEIRO));
+            KeyPair carteiraPassageiro = CriptoUtil.gerarParDeChaves();
+            String chavePassageiro = CriptoUtil.chaveParaString(carteiraPassageiro.getPublic());
+            assertTrue(local.cadastrarUsuario(
+                    "passageiro-distribuido", "senha", TipoUser.PASSAGEIRO, chavePassageiro));
             String tokenPassageiro = local.fazerLogin("passageiro-distribuido", "senha");
-            assertTrue(peer.cadastrarUsuario("passageiro-distribuido", "senha", TipoUser.PASSAGEIRO));
+            assertTrue(peer.cadastrarUsuario(
+                    "passageiro-distribuido", "senha", TipoUser.PASSAGEIRO, chavePassageiro));
             String tokenPeer = peer.fazerLogin("passageiro-distribuido", "senha");
 
-            assertTrue(peer.cadastrarUsuario("motorista-peer", "senha", TipoUser.MOTORISTA));
+            KeyPair carteiraMotorista = CriptoUtil.gerarParDeChaves();
+            assertTrue(peer.cadastrarUsuario("motorista-peer", "senha", TipoUser.MOTORISTA,
+                    CriptoUtil.chaveParaString(carteiraMotorista.getPublic())));
             String tokenMotorista = peer.fazerLogin("motorista-peer", "senha");
             String idCarona = peer.oferecerCarona(
                     tokenMotorista,
@@ -153,7 +183,36 @@ public class ConcorrenciaTest {
             assertEquals("EMPRESA_B", trechoRemoto.getEmpresaId());
             assertNotNull(trechoRemoto.getChavePublicaMotorista());
 
-            String idReserva = local.reservarViagem(tokenPassageiro, itinerarios.get(0));
+            DTORequest autorizacao = new DTORequest();
+            autorizacao.setAcao("RESERVAR");
+            autorizacao.setNonce(UUID.randomUUID().toString());
+            Map<String, Double> rateio = new java.util.TreeMap<>();
+            itinerarios.get(0).getTrechos().stream()
+                    .sorted(java.util.Comparator.comparing(model.Trecho::getTrechoId))
+                    .forEach(trecho -> rateio.merge(
+                            trecho.getChavePublicaMotorista(), trecho.getPreco(), Double::sum));
+            autorizacao.setDestinatariosAutorizados(rateio);
+            autorizacao.setTimestampPartida(itinerarios.get(0).getTimestampPartida());
+            autorizacao.setEmpresaRecebedora(itinerarios.get(0).getEmpresaRecebedora());
+            Map<String, Map<String, Double>> empresas = new java.util.TreeMap<>();
+            itinerarios.get(0).getTrechos().stream()
+                    .sorted(java.util.Comparator.comparing(model.Trecho::getTrechoId))
+                    .forEach(trecho -> empresas.computeIfAbsent(trecho.getChavePublicaEmpresa(),
+                            k -> new java.util.TreeMap<>()).merge(
+                                    trecho.getChavePublicaMotorista(), trecho.getPreco(), Double::sum));
+            autorizacao.setRateioPorEmpresa(empresas);
+            autorizacao.setLogin("passageiro-distribuido");
+            autorizacao.setTrechosAutorizados(itinerarios.get(0).getTrechos().stream()
+                    .map(model.Trecho::getTrechoId).sorted().toList());
+            autorizacao.setAssinatura(CriptoUtil.assinar(
+                    autorizacao.getDadosParaAssinatura(), carteiraPassageiro.getPrivate()));
+            local.iniciarAutorizacaoUsuario(autorizacao);
+            String idReserva;
+            try {
+                idReserva = local.reservarViagem(tokenPassageiro, itinerarios.get(0));
+            } finally {
+                local.limparAutorizacaoUsuario();
+            }
             assertNotNull(idReserva);
             assertTrue("Reserva distribuída não foi registrada no peer", !peer.listarReservas(tokenPeer).isEmpty());
         } finally {
@@ -224,6 +283,34 @@ public class ConcorrenciaTest {
         }
     }
 
+    @Test
+    public void rejeitaMutacaoSemAssinaturaDaCarteira() throws Exception {
+        try (ClienteDeTeste client = novoCliente()) {
+            assertTrue(client.cadastro("sem-assinatura", "senha", TipoUser.MOTORISTA).isSucesso());
+            String token = fazerLogin(client, "sem-assinatura");
+            DTORequest request = ClienteDeTeste.DTORequestTestHelper.ofertaSemAssinatura(token);
+            DTOResponse<?> resposta = client.enviarSemAssinar(request);
+            assertTrue(resposta.getMensagem(), !resposta.isSucesso());
+        }
+    }
+
+    @Test
+    public void consultaConciliacaoPorTcpERejeitaMesInvalido() throws Exception {
+        try (ClienteDeTeste client = novoCliente()) {
+            DTORequest request = ClienteDeTeste.request("CONCILIAR_MES");
+            request.setData("2026-12");
+            DTOResponse<?> resposta = client.enviar(request);
+            assertTrue(resposta.getMensagem(), resposta.isSucesso());
+            assertTrue(resposta.getDados() instanceof Map<?, ?>);
+            Map<?, ?> dados = (Map<?, ?>) resposta.getDados();
+            assertEquals("2026-12", dados.get("mes"));
+            assertEquals("UTC", dados.get("fuso"));
+            assertEquals(Boolean.TRUE, dados.get("completo"));
+            request.setData("2026-13");
+            assertFalse(client.enviar(request).isSucesso());
+        }
+    }
+
     private ClienteDeTeste novoCliente() throws IOException {
         return new ClienteDeTeste("127.0.0.1", servidor.getPorta());
     }
@@ -241,6 +328,9 @@ public class ConcorrenciaTest {
         private final Socket socket;
         private final BufferedReader reader;
         private final PrintWriter writer;
+        private KeyPair wallet;
+        private String loginAtual;
+        private List<?> ultimosItinerarios = List.of();
 
         private ClienteDeTeste(String host, int porta) throws IOException {
             socket = new Socket(host, porta);
@@ -250,10 +340,12 @@ public class ConcorrenciaTest {
         }
 
         private DTOResponse<?> cadastro(String login, String senha, TipoUser tipo) throws IOException {
+            wallet = CriptoUtil.gerarParDeChaves();
             DTORequest request = request("CADASTRAR");
             request.setLogin(login);
             request.setSenha(senha);
             request.setTipoUser(tipo);
+            request.setChavePublica(CriptoUtil.chaveParaString(wallet.getPublic()));
             return enviar(request);
         }
 
@@ -261,7 +353,12 @@ public class ConcorrenciaTest {
             DTORequest request = request("LOGIN");
             request.setLogin(login);
             request.setSenha(senha);
-            return enviar(request);
+            if (wallet != null) {
+                request.setChavePublica(CriptoUtil.chaveParaString(wallet.getPublic()));
+            }
+            DTOResponse<?> resposta = enviar(request);
+            if (resposta.isSucesso()) loginAtual = login;
+            return resposta;
         }
 
         private DTOResponse<?> oferecerCarona(String token, String data, String hora,
@@ -283,17 +380,84 @@ public class ConcorrenciaTest {
             request.setOrigem(origem);
             request.setDestino(destino);
             request.setData(data);
-            return enviar(request);
+            DTOResponse<?> resposta = enviar(request);
+            ultimosItinerarios = resposta.isSucesso() && resposta.getDados() instanceof List<?> lista
+                    ? new ArrayList<>(lista) : List.of();
+            return resposta;
         }
 
         private DTOResponse<?> reservar(int indice, String token) throws IOException {
+            if (indice < 0 || indice >= ultimosItinerarios.size()
+                    || !(ultimosItinerarios.get(indice) instanceof Map<?, ?> itinerario)
+                    || !(itinerario.get("trechos") instanceof List<?> trechos)) {
+                throw new IOException("Refaça a busca antes de reservar.");
+            }
             DTORequest request = request("RESERVAR");
             request.setIndiceItinerario(indice);
             request.setToken(token);
+            request.setLogin(loginAtual);
+            List<Map<?, ?>> ordenados = new ArrayList<>();
+            for (Object item : trechos) {
+                if (!(item instanceof Map<?, ?> trecho)) {
+                    throw new IOException("Trecho inválido no itinerário.");
+                }
+                ordenados.add(trecho);
+            }
+            List<String> ids = new ArrayList<>();
+            for (Map<?, ?> trecho : ordenados) {
+                ids.add(trecho.get("empresaId") + ":" + trecho.get("caronaId") + ":"
+                        + trecho.get("cidadeOrigem") + ">" + trecho.get("cidadeDestino"));
+            }
+            ids.sort(String::compareTo);
+            request.setTrechosAutorizados(ids);
+            ordenados.sort(java.util.Comparator.comparing(trecho -> trecho.get("empresaId") + ":"
+                    + trecho.get("caronaId") + ":" + trecho.get("cidadeOrigem") + ">" + trecho.get("cidadeDestino")));
+            Map<String, Double> rateio = new java.util.TreeMap<>();
+            Map<String, Map<String, Double>> empresas = new java.util.TreeMap<>();
+            for (Map<?, ?> trecho : ordenados) {
+                Object chave = trecho.get("chavePublicaMotorista");
+                Object preco = trecho.get("preco");
+                if (!(chave instanceof String publicKey) || !(preco instanceof Number valor)) {
+                    throw new IOException("Carteira ou preço ausente no itinerário.");
+                }
+                rateio.merge(publicKey, valor.doubleValue(), Double::sum);
+                if (!(trecho.get("chavePublicaEmpresa") instanceof String empresa)) {
+                    throw new IOException("Empresa ausente no itinerário.");
+                }
+                empresas.computeIfAbsent(empresa, k -> new java.util.TreeMap<>())
+                        .merge(publicKey, valor.doubleValue(), Double::sum);
+            }
+            request.setDestinatariosAutorizados(rateio);
+            request.setRateioPorEmpresa(empresas);
+            if (!(itinerario.get("timestampPartida") instanceof Number partida)) {
+                throw new IOException("Horário de partida ausente no itinerário.");
+            }
+            request.setTimestampPartida(partida.longValue());
+            if (!(itinerario.get("empresaRecebedora") instanceof String empresaRecebedora)) {
+                throw new IOException("Empresa recebedora ausente no itinerário.");
+            }
+            request.setEmpresaRecebedora(empresaRecebedora);
             return enviar(request);
         }
 
         private DTOResponse<?> enviar(DTORequest request) throws IOException {
+            if (Set.of("OFERECER_CARONA", "RESERVAR", "DEPOSITAR").contains(request.getAcao())) {
+                if (wallet == null) {
+                    throw new IOException("Carteira de teste não foi criada.");
+                }
+                request.setNonce(UUID.randomUUID().toString());
+                request.setAssinatura(CriptoUtil.assinar(
+                        request.getDadosParaAssinatura(), wallet.getPrivate()));
+            }
+            writer.println(JsonUtil.paraJson(request));
+            String resposta = reader.readLine();
+            if (resposta == null) {
+                throw new IOException("Servidor encerrou a conexão.");
+            }
+            return JsonUtil.paraObject(resposta, DTOResponse.class);
+        }
+
+        private DTOResponse<?> enviarSemAssinar(DTORequest request) throws IOException {
             writer.println(JsonUtil.paraJson(request));
             String resposta = reader.readLine();
             if (resposta == null) {
@@ -306,6 +470,21 @@ public class ConcorrenciaTest {
             DTORequest request = new DTORequest();
             request.setAcao(acao);
             return request;
+        }
+
+        private static final class DTORequestTestHelper {
+            private static DTORequest ofertaSemAssinatura(String token) {
+                DTORequest request = new DTORequest();
+                request.setAcao("OFERECER_CARONA");
+                request.setToken(token);
+                request.setData("2099-12-31");
+                request.setHora("10:00");
+                request.setRota(List.of("VALENTINE", "RHODES"));
+                request.setPrecos(List.of(20.0));
+                request.setVagas(1);
+                request.setAtivaOuNao(true);
+                return request;
+            }
         }
 
         @Override
@@ -356,6 +535,7 @@ public class ConcorrenciaTest {
             executando = false;
             socket.close();
             clientes.shutdownNow();
+            gerenciador.encerrar();
             java.nio.file.Files.deleteIfExists(dataDir.resolve("ledger.json"));
             java.nio.file.Files.deleteIfExists(dataDir);
         }

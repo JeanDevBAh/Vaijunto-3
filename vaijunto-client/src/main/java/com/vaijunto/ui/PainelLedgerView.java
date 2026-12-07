@@ -23,12 +23,12 @@ public final class PainelLedgerView extends VBox {
     private final SessaoUsuario sessao;
     private final Label carteira = new Label("Saldo e reputação não carregados.");
     private final Label status = new Label();
-    private final TextField valorDeposito = new TextField();
     private final TextField idItinerario = new TextField();
     private final TextField chaveAlvo = new TextField();
     private final Spinner<Integer> nota = new Spinner<>(1, 5, 5);
     private final TextField descricao = new TextField();
     private final TextField filtroAuditoria = new TextField();
+    private final TextField mesConciliacao = new TextField();
     private final TextArea resultadoAuditoria = new TextArea();
 
     public PainelLedgerView(SessaoUsuario sessao) {
@@ -43,17 +43,13 @@ public final class PainelLedgerView extends VBox {
         Label titulo = new Label("Saldo, viagem e blockchain");
         titulo.setStyle("-fx-font-size: 16px; -fx-font-weight: bold;");
 
-        valorDeposito.setPromptText("Valor do depósito");
-        Button depositar = new Button("Depositar créditos");
-        depositar.setOnAction(event -> depositar());
         Button atualizarCarteira = new Button("Atualizar saldo e reputação");
         atualizarCarteira.setOnAction(event -> consultarCarteira());
-        HBox deposito = new HBox(8, valorDeposito, depositar, atualizarCarteira);
 
         idItinerario.setPromptText("ID da reserva/itinerário");
         chaveAlvo.setPromptText("Carteira pública do motorista/usuário");
         descricao.setPromptText("Comentário ou motivo");
-        Button concluir = new Button("Concluir viagem e liberar pagamento");
+        Button concluir = new Button("Declarar conclusão e liberar pagamento");
         concluir.setOnAction(event -> concluirViagem());
         Button avaliar = new Button("Registrar avaliação");
         avaliar.setOnAction(event -> avaliar());
@@ -80,9 +76,13 @@ public final class PainelLedgerView extends VBox {
         resultadoAuditoria.setWrapText(true);
         resultadoAuditoria.setPrefRowCount(5);
         resultadoAuditoria.setPromptText("As transações encontradas serão exibidas aqui.");
+        mesConciliacao.setPromptText("AAAA-MM (UTC)");
+        Button conciliar = new Button("Conciliar mês");
+        conciliar.setOnAction(event -> conciliarMes());
 
-        getChildren().addAll(titulo, carteira, deposito, operacoes,
+        getChildren().addAll(titulo, carteira, atualizarCarteira, operacoes,
                 new Label("Auditoria de transações:"), new HBox(8, filtroAuditoria, auditar),
+                new HBox(8, mesConciliacao, conciliar),
                 resultadoAuditoria, status);
     }
 
@@ -115,26 +115,6 @@ public final class PainelLedgerView extends VBox {
                             + " | Ocorrências: " + texto(dados.get("ocorrencias")));
                     status.setText(resposta.getMensagem());
                 });
-    }
-
-    private void depositar() {
-        try {
-            double valor = Double.parseDouble(valorDeposito.getText().trim().replace(',', '.'));
-            if (!Double.isFinite(valor) || valor <= 0) {
-                status.setText("Informe um valor positivo para depositar.");
-                return;
-            }
-            executar("Registrando depósito na blockchain...", () ->
-                    sessao.getClient().depositar(sessao.getToken(), valor), resposta -> {
-                        status.setText(resposta.getMensagem());
-                        if (resposta.isSucesso()) {
-                            valorDeposito.clear();
-                            consultarCarteira();
-                        }
-                    });
-        } catch (NumberFormatException erro) {
-            status.setText("Valor inválido.");
-        }
     }
 
     private void concluirViagem() {
@@ -207,6 +187,28 @@ public final class PainelLedgerView extends VBox {
                     filtroAuditoria.setText(filtro);
                     status.setText(resposta.getMensagem());
                 });
+    }
+
+    private void conciliarMes() {
+        String mes = mesConciliacao.getText().trim();
+        if (mes.isBlank()) {
+            status.setText("Informe o mês no formato AAAA-MM.");
+            return;
+        }
+        executar("Conciliando o ledger...", () -> sessao.getClient().conciliarMes(mes), resposta -> {
+            if (!resposta.isSucesso()) {
+                resultadoAuditoria.clear();
+                status.setText(resposta.getMensagem());
+                return;
+            }
+            resultadoAuditoria.setText(new com.google.gson.GsonBuilder().setPrettyPrinting()
+                    .create().toJson(resposta.getDados()));
+            if (resposta.getDados() instanceof Map<?, ?> dados && Boolean.FALSE.equals(dados.get("completo"))) {
+                status.setText("Conciliação incompleta: há transações antigas sem rateio por empresa.");
+            } else {
+                status.setText(resposta.getMensagem());
+            }
+        });
     }
 
     private void executar(String andamento,
