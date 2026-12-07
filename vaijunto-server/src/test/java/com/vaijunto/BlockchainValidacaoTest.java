@@ -5,6 +5,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.KeyPair;
@@ -252,6 +253,28 @@ public class BlockchainValidacaoTest {
 
         Files.deleteIfExists(ledger);
         Files.deleteIfExists(diretorio);
+    }
+
+    @Test
+    public void falhaAoPersistirNaoConfirmaBlocoEmMemoria() throws IOException {
+        Path diretorio = Files.createTempDirectory("blockchain-falha-gravacao");
+        Path ledger = diretorio.resolve("ledger.json");
+        KeyPair empresa = CriptoUtil.gerarParDeChaves();
+        Blockchain blockchain = new Blockchain(ledger.toString(), Map.of("EMPRESA", empresa.getPublic()));
+        Bloco genesis = blockchain.getUltimoBLoco();
+        Bloco deposito = blocoAssinado(1, deposito(empresa, chave(CriptoUtil.gerarParDeChaves()), 10.0),
+                genesis.getHashAtual(), empresa);
+        Files.delete(ledger);
+        Files.createDirectory(ledger);
+        try {
+            blockchain.adicionarBlocoConfirmado(deposito);
+            throw new AssertionError("A falha de persistência deveria ser informada ao chamador");
+        } catch (UncheckedIOException esperado) {
+            assertEquals(1, blockchain.getCadeia().size());
+        } finally {
+            Files.delete(ledger);
+            Files.delete(diretorio);
+        }
     }
 
     private static void aplicarDeposito(ValidarEstado estado, KeyPair empresa, String destinatario, double valor) {

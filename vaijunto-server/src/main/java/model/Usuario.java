@@ -15,6 +15,7 @@ public class Usuario {
 
     private String login;
     private transient String senha;
+    private transient String senhaHash;
     private String id;
     private String nome;
     private TipoUser tipoUser;
@@ -33,7 +34,8 @@ public class Usuario {
     }
 
     public boolean validarSenha(String senhaInformada) {
-        return this.senha.equals(senhaInformada);
+        return senhaHash != null ? crypto.Senhas.verificar(senhaInformada, senhaHash)
+                : senha != null && senha.equals(senhaInformada);
     }
 
     public String getLogin() {
@@ -42,6 +44,15 @@ public class Usuario {
 
     public String getSenha() {
         return senha;
+    }
+
+    public String getSenhaHash() {
+        return senhaHash;
+    }
+
+    public void setSenhaHash(String senhaHash) {
+        this.senhaHash = senhaHash;
+        this.senha = null;
     }
 
     public String getId() {

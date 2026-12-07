@@ -47,8 +47,10 @@ public class ServidorApi {
         this.servidor.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
         this.servidor.createContext(PREFIXO + "/saude", this::tratarSaude);
         this.servidor.createContext(PREFIXO + "/trechos", this::tratarTrechos);
-        this.servidor.createContext(PREFIXO + "/reservas", this::tratarReservas);
-        this.servidor.createContext(PREFIXO + "/reservas/cancelar", this::tratarCancelarReserva);
+        this.servidor.createContext(PREFIXO + "/reservas", ex ->
+                responder(ex, 410, erro("Reserva direta desativada; use o fluxo coordenado.")));
+        this.servidor.createContext(PREFIXO + "/reservas/cancelar", ex ->
+                responder(ex, 410, erro("Cancelamento direto desativado; use o fluxo coordenado.")));
         this.servidor.createContext(PREFIXO + "/reservas/cancelar/preparar", this::tratarPrepararCancelamento);
         this.servidor.createContext(PREFIXO + "/reservas/cancelar/confirmar", this::tratarConfirmarCancelamento);
         this.servidor.createContext(PREFIXO + "/reservas/cancelar/abortar", this::tratarAbortarCancelamento);
