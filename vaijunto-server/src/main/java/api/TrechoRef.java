@@ -26,7 +26,7 @@ public class TrechoRef {
         r.hora = t.getHora();
         r.preco = t.getPreco();
         r.vagas = t.getLugaresDisponiveis();
-        r.motoristaLogin = t.getMotorista(); 
+        r.motoristaLogin = t.getMotorista(); // Usa o getMotorista() que já existe!
         return r;
     }
 

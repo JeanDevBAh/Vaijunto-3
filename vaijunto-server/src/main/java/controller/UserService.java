@@ -1,7 +1,6 @@
 package controller;
 
 import crypto.CriptoUtil;
-import crypto.Senhas;
 import java.security.KeyPair;
 import java.util.Map;
 import java.util.UUID;
@@ -38,9 +37,6 @@ public class UserService {
     public void aplicarCadastro(Evento e) {
         TipoUser tipo = e.tipoUser == null ? null : TipoUser.valueOf(e.tipoUser);
         Usuario u = new Usuario(e.login, e.senha, e.usuarioId, tipo);
-        if (e.senhaHash != null) {
-            u.setSenhaHash(e.senhaHash);
-        }
         atribuirChavesCriptograficas(u);
         usuarios.put(e.login, u);
     }
@@ -50,14 +46,6 @@ public class UserService {
         if (u != null) {
             u.setTipoUser(TipoUser.valueOf(e.tipoUser));
         }
-    }
-
-    public void aplicarSenhaAtualizada(Evento e) {
-        Usuario u = usuarios.get(e.login);
-        if (u == null || e.senhaHash == null) {
-            throw new IllegalStateException("Evento de senha inválido para usuário " + e.login);
-        }
-        u.setSenhaHash(e.senhaHash);
     }
 
     public Usuario buscarPorLogin(String login) {
@@ -71,7 +59,6 @@ public class UserService {
             return false;
         }
         Usuario newUser = new Usuario(login, senha, tipo); // o id (UUID) é gerado aqui
-        newUser.setSenhaHash(Senhas.criarHash(senha));
         atribuirChavesCriptograficas(newUser);
         if (wal != null) {
             wal.adicionar(Evento.usuarioCadastrado(newUser));
@@ -80,16 +67,9 @@ public class UserService {
         return true;
     }
 
-    public synchronized String fazerLogin(String login, String senha) {
+    public String fazerLogin(String login, String senha) {
         Usuario user = usuarios.get(login);
-        if (user != null && user.validarSenha(senha)) {
-            if (user.getSenhaHash() == null) {
-                String senhaHash = Senhas.criarHash(senha);
-                if (wal != null) {
-                    wal.adicionar(Evento.usuarioSenhaAtualizada(login, senhaHash));
-                }
-                user.setSenhaHash(senhaHash);
-            }
+        if (user != null && user.getSenha().equals(senha)) {
             String token = UUID.randomUUID().toString();
             this.ativos.put(token, user);
             return token;

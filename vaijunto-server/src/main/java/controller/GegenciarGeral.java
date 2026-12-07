@@ -60,7 +60,7 @@ public class GegenciarGeral {
     private java.security.PrivateKey chavePrivadaEmpresa;
     private Blockchain blockchain;
     private final Map<String, String> carteirasMotoristas = new ConcurrentHashMap<>();
-    private volatile ConsensoService consensoService;
+    private ConsensoService consensoService;
     private final CaronaService caronaService;
     private final ReservaService reservaService;
     private final UserService userService;
@@ -69,7 +69,7 @@ public class GegenciarGeral {
     private final Wal wal;
     private final Map<String, String> peers;
     private final ClienteConsorcio clienteConsorcio;
-    private volatile MonitorPeers monitorPeers;
+    private MonitorPeers monitorPeers;
     private final Map<String, ReservaDistribuidaPendente> reservasDistribuidasPendentes = new ConcurrentHashMap<>();
     private final Map<String, String> transacoesLocais = new ConcurrentHashMap<>();
     private final Map<String, List<String>> transacoesParticipantes = new ConcurrentHashMap<>();
@@ -90,24 +90,7 @@ public class GegenciarGeral {
 
     /** Usado pelo servidor: abre o log no caminho informado e usa a identidade da Config. */
     public GegenciarGeral(String caminhoWal, Config config) {
-        this(new Wal(caminhoWal), config.empresaId, config.peers,
-                caminhoLedger(config));
-    }
-
-    private static String caminhoLedger(Config config) {
-        java.nio.file.Path destino = java.nio.file.Paths.get(config.dataDir, "ledger_" + config.empresaId + ".json");
-        java.nio.file.Path anterior = java.nio.file.Paths.get("ledger_" + config.empresaId + ".json");
-        try {
-            java.nio.file.Files.createDirectories(destino.toAbsolutePath().getParent());
-            if (!java.nio.file.Files.exists(destino) && java.nio.file.Files.exists(anterior)
-                    && !destino.toAbsolutePath().normalize().equals(anterior.toAbsolutePath().normalize())) {
-                java.nio.file.Files.copy(anterior, destino);
-                System.out.println("[BLOCKCHAIN] Ledger anterior copiado para " + destino);
-            }
-        } catch (java.io.IOException e) {
-            throw new java.io.UncheckedIOException("Falha ao preparar o ledger em " + destino, e);
-        }
-        return destino.toString();
+        this(new Wal(caminhoWal), config.empresaId, config.peers);
     }
 
     /**
@@ -155,11 +138,6 @@ public class GegenciarGeral {
                 this.peers, wal, votosBlocosEmitidos);
         executorRetentativas.scheduleWithFixedDelay(
                 this::processarRetentativasCancelamento, 2, 2, TimeUnit.SECONDS);
-        executorRetentativas.scheduleWithFixedDelay(() -> {
-            if (monitorPeers != null) {
-                consensoService.sincronizarComRede();
-            }
-        }, 5, 5, TimeUnit.SECONDS);
     }
 
 
@@ -167,7 +145,6 @@ public class GegenciarGeral {
     private void aplicarEvento(Evento e) {
         switch (e.tipo) {
             case USUARIO_CADASTRADO:    userService.aplicarCadastro(e); break;
-            case USUARIO_SENHA_ATUALIZADA: userService.aplicarSenhaAtualizada(e); break;
             case USUARIO_TIPO_ALTERADO: userService.aplicarMudancaTipo(e); break;
             case CARONA_CRIADA:         caronaService.aplicarCriacao(e); break;
             case CARONA_CANCELADA:      caronaService.aplicarCancelamento(e); break;
@@ -469,28 +446,17 @@ public String reservarViagem(String token, Itinerario itinerario) {
                 Map<String, Double> divisaoMotoristas = new HashMap<>();
                 for (Trecho t : trechosOrdenados) {
                     String chaveMot = carteirasMotoristas.get(t.getTrechoId());
-                    if (chaveMot == null && (t.getEmpresaId() == null || empresaId.equals(t.getEmpresaId()))) {
+                    if (chaveMot == null) {
                         chaveMot = getChavePublicaUsuario(t.getMotorista());
                     }
-                    try {
-                        if (chaveMot == null) {
-                            throw new IllegalArgumentException("Carteira ausente");
-                        }
-                        CriptoUtil.stringParaChavePublica(chaveMot);
-                    } catch (RuntimeException e) {
-                        falhou = true;
-                        motivo = "carteira ausente ou inválida para o trecho " + t.getTrechoId();
-                        System.err.println("[2PC] " + motivo + ": " + e.getMessage());
-                        break;
+                    if (chaveMot != null) {
+                        divisaoMotoristas.put(chaveMot, divisaoMotoristas.getOrDefault(chaveMot, 0.0) + t.getPreco());
                     }
-                    divisaoMotoristas.put(chaveMot, divisaoMotoristas.getOrDefault(chaveMot, 0.0) + t.getPreco());
                 }
 
-                if (falhou || divisaoMotoristas.isEmpty()) {
+                if (divisaoMotoristas.isEmpty()) {
                     falhou = true;
-                    if (divisaoMotoristas.isEmpty()) {
-                        motivo = "não foi possível identificar as carteiras dos motoristas";
-                    }
+                    motivo = "não foi possível identificar as carteiras dos motoristas";
                 } else if (!blockchain.getValidarEstado().prepararEscrow(
                         txId, passageiro.getChavePublica(), divisaoMotoristas)) {
                     falhou = true;
@@ -541,9 +507,6 @@ public String reservarViagem(String token, Itinerario itinerario) {
         // O lock confirmado na blockchain é a decisão COMMIT durável do 2PC.
         // Antes dele, qualquer falha libera o saldo reservado e aborta os assentos.
         if (falhou) {
-            if (escrowPreparado) {
-                blockchain.getValidarEstado().abortarEscrowPreparado(txId);
-            }
             executarRollbackDistribuido(txId, motivo);
             return null;
         }
@@ -1355,7 +1318,7 @@ public String reservarViagem(String token, Itinerario itinerario) {
     }
 
     public boolean isCadeiaLocalValida() {
-        return !blockchain.isLedgerCorrompido() && blockchain.isCadeiaValida(blockchain.getCadeia());
+        return blockchain.isCadeiaValida(blockchain.getCadeia());
     }
 
     public List<Bloco> getCadeiaBlockchain() {

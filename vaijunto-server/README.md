@@ -83,8 +83,8 @@ A API REST do **VaiJunto 2.0** permite a comunicação inter-servidores (*peer-t
 | :---: | :--- | :--- | :--- | :--- |
 | **`GET`** | `/api/v1/saude` | Health-check e identificação do nó | Monitoramento ativo (*Heartbeat*) | `200`, `405` |
 | **`GET`** | `/api/v1/trechos` | Consulta trechos com vagas em uma data | Descoberta distribuída em Grafo P2P | `200`, `400`, `405` |
-| **`POST`** | `/api/v1/reservas` | Reserva direta antiga desativada | Use o fluxo coordenado | `410` |
-| **`POST`** | `/api/v1/reservas/cancelar` | Cancelamento direto antigo desativado | Use o fluxo coordenado | `410` |
+| **`POST`** | `/api/v1/reservas` | Solicita e confirma reserva direta | Execução de reserva remota | `200`, `400`, `409` |
+| **`POST`** | `/api/v1/reservas/cancelar` | Cancela uma reserva existente de usuário | Liberação de assentos / Rollback | `200`, `400`, `405` |
 | **`GET`** | `/api/v1/reservas/estado` | Consulta o status de uma reserva por ID | Auditoria de estado do nó | `200`, `400`, `405` |
 | **`POST`** | `/api/v1/tx/{txId}/prepare` | **Fase 1 do 2PC**: Reserva temporária de assentos | Voto *Prepare* com retenção por TTL | `200`, `400`, `401`, `409` |
 | **`POST`** | `/api/v1/tx/{txId}/commit` | **Fase 2 do 2PC**: Efetiva a reserva temporária | *Global Commit* (Efetivação atômica) | `200`, `401`, `409` |
@@ -235,10 +235,49 @@ Permite a auditoria e a resolução de incertezas de outros nós em relação ao
 
 ---
 
-### 7. Reservas remotas antigas
+### 7. Gestão Direta de Reservas Remotas
+Usado para criação ou cancelamento direto de reservas entre nós do consórcio fora do fluxo de transação distribuída multi-trecho.
 
-As rotas diretas `/api/v1/reservas` e `/api/v1/reservas/cancelar` retornam
-`410 Gone`. Use o fluxo coordenado de reservas e cancelamentos.
+#### **Efetuar Reserva Direta:**
+- **Endpoint:** `POST /api/v1/reservas`
+- **Corpo da Requisição (JSON):**
+  ```json
+  {
+    "passageiroLogin": "passageiro_123",
+    "trechos": [
+      {
+        "caronaId": "550e8400-e29b-41d4-a716-446655440000",
+        "origem": "VALENTINE",
+        "destino": "RHODES"
+      }
+    ]
+  }
+  ```
+- **Resposta de Sucesso (`200 OK`):**
+  ```json
+  {
+    "sucesso": true,
+    "idReserva": "reserva-uuid-456",
+    "mensagem": "Reserva confirmada no peer."
+  }
+  ```
+
+#### **Cancelar Reserva Remota:**
+- **Endpoint:** `POST /api/v1/reservas/cancelar`
+- **Corpo da Requisição (JSON):**
+  ```json
+  {
+    "passageiroLogin": "passageiro_123",
+    "idReserva": "reserva-uuid-456"
+  }
+  ```
+- **Resposta de Sucesso (`200 OK`):**
+  ```json
+  {
+    "sucesso": true,
+    "mensagem": "Reserva cancelada no peer."
+  }
+  ```
 
 ---
 
@@ -348,23 +387,7 @@ mvn test
 ```
 
 * **`ConcorrenciaTest.java`**: Simula múltiplas conexões paralelas disputando cadastros e assentos locais.
-* **`ConsorcioTransacaoTest.java`**: Testa concorrência por saldo, rateio entre empresas, falha de quórum e retorno de peer.
-* **`BlockchainValidacaoTest.java`** e **`EscrowPreparacaoTest.java`**: Testam validação, adulteração e falha de gravação do ledger.
-* **`UserServiceTest.java`**: Testa o login e a atualização de senhas de usuários legados.
-
-O ledger agora fica em `DATA_DIR/ledger_<EMPRESA_ID>.json`, junto ao WAL.
-Se o arquivo novo ainda não existir e houver um ledger antigo no diretório de
-execução, ele é copiado para o novo local sem remover o original. Faça backup
-dos dados antes de atualizar. Os volumes do Compose preservam os dados novos,
-mas não recuperam automaticamente arquivos que estavam apenas no sistema de
-arquivos de um contêiner anterior: copie-os antes de recriá-lo.
-
-Cadastros novos gravam hash de senha com PBKDF2; usuários legados são
-atualizados ao entrar. As linhas antigas do WAL não são reescritas e podem
-continuar contendo senhas em texto: proteja os arquivos e backups existentes.
-As chaves criptográficas ainda são derivadas de identificadores e a migração de
-identidade entre empresas ainda não está implementada. Não use esta versão como
-sistema de autenticação seguro em rede não confiável.
+* **`ConsorcioTransacaoTest.java`**: Valida a atomicidade do protocolo 2PC e retentativas em caso de ausência de resposta REST.
 
 ### Simulador Autônomo de Passageiros (Headless)
 
@@ -385,7 +408,7 @@ Para verificar a tolerância a falhas exigida na apresentação do projeto:
 
 1. **Simular a Queda de uma Empresa**:
 ```bash
-docker stop vaijunto-empresa-b
+docker stop vaijunto-server-2
 
 ```
 
@@ -393,7 +416,7 @@ docker stop vaijunto-empresa-b
 
 2. **Recuperação e Consistência (WAL)**:
 ```bash
-docker start vaijunto-empresa-b
+docker start vaijunto-server-2
 
 ```
 

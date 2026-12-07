@@ -28,7 +28,6 @@ public class Evento {
     // --- usuário ---
     public String login;
     public String senha;
-    public String senhaHash;
     public String usuarioId;
     public String tipoUser;
 
@@ -101,17 +100,8 @@ public class Evento {
         e.tipo = TipoEvento.USUARIO_CADASTRADO;
         e.login = u.getLogin();
         e.senha = u.getSenha();
-        e.senhaHash = u.getSenhaHash();
         e.usuarioId = u.getId();
         e.tipoUser = u.getTipoUser() == null ? null : u.getTipoUser().name();
-        return e;
-    }
-
-    public static Evento usuarioSenhaAtualizada(String login, String senhaHash) {
-        Evento e = new Evento();
-        e.tipo = TipoEvento.USUARIO_SENHA_ATUALIZADA;
-        e.login = login;
-        e.senhaHash = senhaHash;
         return e;
     }
 

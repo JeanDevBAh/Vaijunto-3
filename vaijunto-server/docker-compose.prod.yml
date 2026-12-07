@@ -12,8 +12,6 @@ services:
     ports:
       - "8080:8080"
       - "7070:7070"
-    volumes:
-      - empresa_a_data:/data/empresa_a
     restart: unless-stopped
 
   empresa-b:
@@ -29,8 +27,6 @@ services:
     ports:
       - "8081:8081"
       - "7071:7071"
-    volumes:
-      - empresa_b_data:/data/empresa_b
     restart: unless-stopped
 
   empresa-c:
@@ -46,11 +42,4 @@ services:
     ports:
       - "8082:8082"
       - "7072:7072"
-    volumes:
-      - empresa_c_data:/data/empresa_c
     restart: unless-stopped
-
-volumes:
-  empresa_a_data:
-  empresa_b_data:
-  empresa_c_data:

@@ -1,18 +1,14 @@
 package blockchain;
 
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.UncheckedIOException;
+import java.io.OutputStreamWriter;
 import java.io.Writer;
-import java.nio.channels.Channels;
-import java.nio.channels.FileChannel;
 import java.lang.reflect.Type;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
-import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
 import java.security.PublicKey;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -78,7 +74,7 @@ public class Blockchain {
         this.cadeia.clear();
         this.cadeia.add(criarBlocoGenesis());
         if (!ledgerCorrompido) {
-            salvarEmDisco(cadeia);
+            salvarEmDisco();
         }
     }
 
@@ -92,10 +88,6 @@ public class Blockchain {
 
     public ValidarEstado getValidarEstado(){
         return validarEstado;
-    }
-
-    public synchronized boolean isLedgerCorrompido() {
-        return ledgerCorrompido;
     }
 
     public synchronized PublicKey getChaveEmpresa(String empresaId) {
@@ -147,13 +139,11 @@ public class Blockchain {
         if(!validarNovoBloco(copia) || !validarCertificadoQuorum(copia)){
             return false;
         }
-        List<Bloco> novaCadeia = new ArrayList<>(cadeia);
-        novaCadeia.add(copia);
-        salvarEmDisco(novaCadeia);
         for (Transacao tx : copia.getTransacoes()){
             validarEstado.aplicarTransacaoNoEstado(tx);
         }
-        cadeia = novaCadeia;
+        cadeia.add(copia);
+        salvarEmDisco();
         return true;
     }
 
@@ -235,10 +225,10 @@ public class Blockchain {
         if (!isCadeiaValida(copia)) {
             return false;
         }
-        salvarEmDisco(copia);
         this.cadeia = copia;
         this.validarEstado.reconstruirEstado(this.cadeia);
         ledgerCorrompido = false;
+        salvarEmDisco();
             return true;
         }
         return false;
@@ -265,29 +255,11 @@ public class Blockchain {
         return resultado;
     }
 
-    private void salvarEmDisco(List<Bloco> blocos) {
-        Path destino = Paths.get(caminhoArquivo).toAbsolutePath();
-        Path temporario = null;
-        try {
-            Files.createDirectories(destino.getParent());
-            temporario = Files.createTempFile(destino.getParent(), destino.getFileName().toString(), ".tmp");
-            try (FileChannel canal = FileChannel.open(temporario, StandardOpenOption.WRITE);
-                 Writer writer = Channels.newWriter(canal, StandardCharsets.UTF_8)) {
-                gson.toJson(blocos, writer);
-                writer.flush();
-                canal.force(true);
-            }
-            Files.move(temporario, destino, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+    private void salvarEmDisco() {
+        try (Writer writer = new OutputStreamWriter(new FileOutputStream(caminhoArquivo), StandardCharsets.UTF_8)) {
+            gson.toJson(this.cadeia, writer);
         } catch (IOException e) {
-            throw new UncheckedIOException("Erro ao salvar ledger em disco: " + destino, e);
-        } finally {
-            if (temporario != null) {
-                try {
-                    Files.deleteIfExists(temporario);
-                } catch (IOException e) {
-                    System.err.println("[BLOCKCHAIN] Falha ao remover arquivo temporário: " + e.getMessage());
-                }
-            }
+            System.err.println("[BLOCKCHAIN] Erro ao salvar ledger em disco: " + e.getMessage());
         }
     }
 }

@@ -60,7 +60,7 @@ public final class Config {
     @Override
     public String toString() {
         return "Config{empresa=" + empresaId + ", tcp=" + portaTcp + ", http=" + portaHttp
-            + ", dados=" + dataDir + ", peers=" + peers + "}";
+            + ", dados=" + dataDir + ", token=" + consorcioToken + ", peers=" + peers + "}";
     }
 }
 
