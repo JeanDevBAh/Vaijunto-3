@@ -42,6 +42,8 @@ public final class PainelLedgerView extends VBox {
         setPadding(new Insets(10, 0, 0, 0));
         Label titulo = new Label("Saldo, viagem e blockchain");
         titulo.setStyle("-fx-font-size: 16px; -fx-font-weight: bold;");
+        carteira.setWrapText(true);
+        carteira.setMaxWidth(Double.MAX_VALUE);
 
         Button atualizarCarteira = new Button("Atualizar saldo e reputação");
         atualizarCarteira.setOnAction(event -> consultarCarteira());
@@ -112,7 +114,7 @@ public final class PainelLedgerView extends VBox {
                     carteira.setText("Disponível: " + moeda(dados.get("saldoDisponivel"))
                             + " | Bloqueado: " + moeda(dados.get("saldoBloqueado"))
                             + " | Nota média: " + texto(dados.get("notaMedia"))
-                            + " | Ocorrências: " + texto(dados.get("ocorrencias")));
+                            + "\nOcorrências registradas: " + FormatacaoLedger.ocorrencias(dados.get("ocorrencias")));
                     status.setText(resposta.getMensagem());
                 });
     }
@@ -201,8 +203,13 @@ public final class PainelLedgerView extends VBox {
                 status.setText(resposta.getMensagem());
                 return;
             }
-            resultadoAuditoria.setText(new com.google.gson.GsonBuilder().setPrettyPrinting()
-                    .create().toJson(resposta.getDados()));
+            try {
+                resultadoAuditoria.setText(FormatacaoLedger.conciliacao(resposta.getDados()));
+            } catch (IllegalArgumentException erro) {
+                resultadoAuditoria.clear();
+                status.setText(erro.getMessage());
+                return;
+            }
             if (resposta.getDados() instanceof Map<?, ?> dados && Boolean.FALSE.equals(dados.get("completo"))) {
                 status.setText("Conciliação incompleta: há transações antigas sem rateio por empresa.");
             } else {

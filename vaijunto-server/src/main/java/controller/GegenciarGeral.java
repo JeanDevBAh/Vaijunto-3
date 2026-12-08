@@ -396,7 +396,20 @@ public class GegenciarGeral {
         for (CompletableFuture<List<Trecho>> tarefa : tarefas) {
             trechos.addAll(tarefa.join());
         }
-        return buscarItinerariosComTrechos(origem, destino, data, trechos);
+        List<Itinerario> itinerarios = buscarItinerariosComTrechos(origem, destino, data, trechos);
+        Map<String, Map<String, Object>> reputacoes = new HashMap<>();
+        ValidarEstado estado = blockchain.getValidarEstado();
+        for (Itinerario itinerario : itinerarios) {
+            Map<String, Map<String, Object>> motoristas = new HashMap<>();
+            for (Trecho trecho : itinerario.getTrechos()) {
+                String chave = trecho.getChavePublicaMotorista();
+                if (chave != null && !chave.isBlank()) {
+                    motoristas.put(chave, reputacoes.computeIfAbsent(chave, estado::getReputacao));
+                }
+            }
+            itinerario.setReputacaoMotoristas(motoristas);
+        }
+        return itinerarios;
     }
 
     private List<Itinerario> buscarItinerariosComTrechos(Cidades origem, Cidades destino, String data, List<Trecho> trechos) {
@@ -462,6 +475,15 @@ public String reservarViagem(String token, Itinerario itinerario) {
         }
         if (itinerario == null || itinerario.getTrechos().isEmpty()) {
             return null;
+        }
+        for (Trecho trecho : itinerario.getTrechos()) {
+            String chaveMotorista = carteirasMotoristas.get(trecho.getTrechoId());
+            if (chaveMotorista == null && empresaId.equals(trecho.getEmpresaId())) {
+                chaveMotorista = getChavePublicaUsuario(trecho.getMotorista());
+            }
+            if (passageiro.getChavePublica().equals(chaveMotorista)) {
+                throw new IllegalArgumentException("Você não pode reservar uma carona oferecida por você.");
+            }
         }
         Long timestampPartida = calcularTimestampPartida(itinerario);
         if (timestampPartida == null) {

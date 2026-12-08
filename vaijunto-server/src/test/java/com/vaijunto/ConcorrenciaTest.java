@@ -126,6 +126,33 @@ public class ConcorrenciaTest {
     }
 
     @Test
+    public void motoristaNaoPodeReservarSuaCaronaAposMudarDeTipo() throws Exception {
+        try (ClienteDeTeste client = novoCliente()) {
+            assertTrue(client.cadastro("motorista-proprio", "senha", TipoUser.MOTORISTA).isSucesso());
+            String token = fazerLogin(client, "motorista-proprio");
+            assertTrue(client.oferecerCarona(token, "2099-12-31", "10:00",
+                    List.of("VALENTINE", "RHODES"), List.of(25.0), 1).isSucesso());
+            DTORequest mudanca = ClienteDeTeste.request("MUDAR_TIPO_USUARIO");
+            mudanca.setToken(token);
+            mudanca.setTipoUser(TipoUser.PASSAGEIRO);
+            assertTrue(client.enviar(mudanca).isSucesso());
+            DTORequest carteira = ClienteDeTeste.request("CONSULTAR_CARTEIRA");
+            carteira.setToken(token);
+            Map<?, ?> antes = (Map<?, ?>) client.enviar(carteira).getDados();
+
+            assertTrue(client.buscarViagens("VALENTINE", "RHODES", "2099-12-31").isSucesso());
+            DTOResponse<?> resposta = client.reservar(0, token);
+            assertFalse(resposta.isSucesso());
+            assertTrue(resposta.getMensagem().contains("carona oferecida por você"));
+            Map<?, ?> depois = (Map<?, ?>) client.enviar(carteira).getDados();
+            assertEquals(antes.get("saldoDisponivel"), depois.get("saldoDisponivel"));
+            assertEquals(antes.get("saldoBloqueado"), depois.get("saldoBloqueado"));
+            DTOResponse<?> busca = client.buscarViagens("VALENTINE", "RHODES", "2099-12-31");
+            assertTrue(((List<?>) busca.getDados()).size() > 0);
+        }
+    }
+
+    @Test
     public void deveReservarTrechoDeOutraEmpresa() throws Exception {
         ServerSocket socketPeer = new ServerSocket(0);
         int portaPeer = socketPeer.getLocalPort();
@@ -441,7 +468,7 @@ public class ConcorrenciaTest {
         }
 
         private DTOResponse<?> enviar(DTORequest request) throws IOException {
-            if (Set.of("OFERECER_CARONA", "RESERVAR", "DEPOSITAR").contains(request.getAcao())) {
+            if (Set.of("OFERECER_CARONA", "RESERVAR", "DEPOSITAR", "MUDAR_TIPO_USUARIO").contains(request.getAcao())) {
                 if (wallet == null) {
                     throw new IOException("Carteira de teste não foi criada.");
                 }

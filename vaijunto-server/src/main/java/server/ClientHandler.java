@@ -416,6 +416,8 @@ private DTOResponse<?> tratarCancelarReserva(DTORequest request) {
             return new DTOResponse<>(true, "Reserva confirmada com sucesso.", idReserva);
         } catch (SecurityException e) {
             return new DTOResponse<>(false, "Usuário não autenticado.");
+        } catch (IllegalArgumentException e) {
+            return new DTOResponse<>(false, e.getMessage());
         }
     }
 

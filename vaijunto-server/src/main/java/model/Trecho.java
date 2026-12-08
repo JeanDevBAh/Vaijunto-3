@@ -58,6 +58,17 @@ public class Trecho {
         return false;
     }
 
+    public synchronized void registrarPassageiroConfirmado(Usuario passageiro) {
+        if (passageiro == null || passageiro.getLogin() == null || passageiro.getLogin().isBlank()) {
+            throw new IllegalArgumentException("Passageiro confirmado inválido.");
+        }
+        boolean jaRegistrado = passageiros.stream()
+                .anyMatch(atual -> atual.getLogin().equals(passageiro.getLogin()));
+        if (!jaRegistrado) {
+            passageiros.add(passageiro);
+        }
+    }
+
     // CORREÇÃO: idem, libera a vaga e remove o passageiro atomicamente.
     public synchronized void liberarLugar(String loginPassageiro) {
         if (this.lugaresDisponiveis < this.totalLugares) {

@@ -14,6 +14,8 @@ import javafx.scene.control.Label;
 import javafx.scene.control.ListView;
 import javafx.scene.control.ScrollPane;
 import javafx.scene.control.Spinner;
+import javafx.scene.control.Tab;
+import javafx.scene.control.TabPane;
 import javafx.scene.control.TextField;
 import javafx.scene.control.TextArea;
 import javafx.scene.layout.GridPane;
@@ -51,6 +53,8 @@ public class MotoristaView extends VBox {
     private final Spinner<Integer> vagas = new Spinner<>(1, 99, 1);
     private final TextField idCarona = new TextField();
     private final ListView<String> caronas = new ListView<>();
+    private final ListView<String> passageiros = new ListView<>();
+    private final List<Object> caronasEncontradas = new ArrayList<>();
     private final TextArea detalhes = new TextArea();
     private final TextField status = new TextField();
     private final Button publicar = new Button("Oferecer carona");
@@ -68,9 +72,6 @@ public class MotoristaView extends VBox {
         setSpacing(12);
         setPadding(new Insets(24));
         status.setEditable(false);
-        VBox conteudo = new VBox(12);
-        conteudo.setFillWidth(true);
-
         Label titulo = new Label("Dashboard do Motorista - " + sessao.getLogin());
         titulo.setStyle("-fx-font-size: 20px; -fx-font-weight: bold;");
         List<Cidades> disponiveis = List.of(Cidades.values()).stream()
@@ -107,31 +108,54 @@ public class MotoristaView extends VBox {
         detalhes.setPrefRowCount(3);
         detalhes.setPromptText("Selecione uma carona para copiar seus dados.");
         caronas.getSelectionModel().selectedItemProperty()
-                .addListener((obs, antigo, novo) -> detalhes.setText(novo == null ? "" : novo));
+                .addListener((obs, antigo, novo) -> {
+                    detalhes.setText(novo == null ? "" : novo);
+                    passageiros.getItems().clear();
+                    int indice = caronas.getSelectionModel().getSelectedIndex();
+                    if (indice >= 0 && indice < caronasEncontradas.size()
+                            && caronasEncontradas.get(indice) instanceof java.util.Map<?, ?> carona) {
+                        Object id = carona.get("id");
+                        if (id != null) {
+                            idCarona.setText(String.valueOf(id));
+                        }
+                    }
+                });
+        passageiros.setPlaceholder(new Label("Selecione uma carona e consulte seus passageiros."));
+        passageiros.setPrefHeight(140);
 
-        idCarona.setPromptText("ID da carona");
+        idCarona.setPromptText("Selecione uma carona ou informe seu ID");
         Button cancelar = new Button("Cancelar carona");
         cancelar.setOnAction(e -> cancelarCarona());
-        Button passageiros = new Button("Consultar passageiros");
-        passageiros.setOnAction(e -> consultarPassageiros());
-        HBox operacoes = new HBox(8, idCarona, cancelar, passageiros);
+        Button consultar = new Button("Consultar passageiros");
+        consultar.setOnAction(e -> consultarPassageiros());
+        HBox operacoes = new HBox(8, idCarona, cancelar, consultar);
 
         Button trocar = new Button("Mudar para Passageiro");
         trocar.setOnAction(e -> mudarTipo());
         Button sair = new Button("Sair");
         sair.setOnAction(e -> sair());
 
-        conteudo.getChildren().addAll(titulo, formulario, new Label("Rota e preço de cada trecho:"),
-                rotaEditor, controlesRota, publicar, listar, caronas, detalhes,
-                operacoes, painelLedger, trocar, sair, status);
+        VBox conteudoCaronas = new VBox(12,
+                formulario, new Label("Rota e preço de cada trecho:"), rotaEditor,
+                controlesRota, publicar, listar, caronas, detalhes, operacoes,
+                new Label("Passageiros confirmados por trecho:"), passageiros);
+        ScrollPane rolagemCaronas = new ScrollPane(conteudoCaronas);
+        rolagemCaronas.setFitToWidth(true);
+        rolagemCaronas.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
+        rolagemCaronas.setPannable(true);
 
-        ScrollPane rolagem = new ScrollPane(conteudo);
-        rolagem.setFitToWidth(true);
-        rolagem.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
-        rolagem.setVbarPolicy(ScrollPane.ScrollBarPolicy.AS_NEEDED);
-        rolagem.setPannable(true);
-        VBox.setVgrow(rolagem, javafx.scene.layout.Priority.ALWAYS);
-        getChildren().add(rolagem);
+        ScrollPane rolagemLedger = new ScrollPane(painelLedger);
+        rolagemLedger.setFitToWidth(true);
+        rolagemLedger.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
+        rolagemLedger.setPannable(true);
+
+        Tab caronasTab = new Tab("Caronas e passageiros", rolagemCaronas);
+        Tab ledgerTab = new Tab("Carteira e ledger", rolagemLedger);
+        caronasTab.setClosable(false);
+        ledgerTab.setClosable(false);
+        TabPane abas = new TabPane(caronasTab, ledgerTab);
+        VBox.setVgrow(abas, javafx.scene.layout.Priority.ALWAYS);
+        getChildren().addAll(titulo, abas, new HBox(8, trocar, sair), status);
     }
 
     private void oferecerCarona() {
@@ -216,8 +240,11 @@ public class MotoristaView extends VBox {
         executarOperacao("Carregando caronas...", () ->
                 sessao.getClient().minhasCaronas(sessao.getToken()), resposta -> {
                     caronas.getItems().clear();
+                    caronasEncontradas.clear();
+                    passageiros.getItems().clear();
                     if (resposta.isSucesso() && resposta.getDados() instanceof List<?> lista) {
                         for (Object carona : lista) {
+                            caronasEncontradas.add(carona);
                             caronas.getItems().add(formatarCarona(carona));
                         }
                     }
@@ -243,9 +270,16 @@ public class MotoristaView extends VBox {
         executarOperacao("Consultando passageiros...", () ->
                 sessao.getClient().consultaPassageiros(sessao.getToken(), idCarona.getText().trim()),
                 resposta -> {
-                    caronas.getItems().clear();
+                    passageiros.getItems().clear();
                     if (resposta.isSucesso() && resposta.getDados() instanceof java.util.Map<?, ?> mapa) {
-                        mapa.forEach((trecho, nomes) -> caronas.getItems().add(trecho + ": " + nomes));
+                        mapa.forEach((trecho, nomes) -> {
+                            String listaNomes = nomes instanceof List<?> lista
+                                    ? lista.isEmpty() ? "Nenhum passageiro confirmado"
+                                            : lista.stream().map(String::valueOf)
+                                                    .collect(java.util.stream.Collectors.joining(", "))
+                                    : String.valueOf(nomes);
+                            passageiros.getItems().add(trecho + ": " + listaNomes);
+                        });
                     }
                     status.setText(resposta.getMensagem());
                 });

@@ -3,6 +3,7 @@ package model;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
@@ -22,6 +23,7 @@ public class Itinerario {
     private final double precoTotal;
     private final Long timestampPartida;
     private String empresaRecebedora;
+    private Map<String, Map<String, Object>> reputacaoMotoristas = Map.of();
 
     public Itinerario(List<Trecho> trechos) {
         if (trechos == null || trechos.isEmpty()) {
@@ -86,6 +88,14 @@ public class Itinerario {
 
     public void setEmpresaRecebedora(String empresaRecebedora) {
         this.empresaRecebedora = empresaRecebedora;
+    }
+
+    public Map<String, Map<String, Object>> getReputacaoMotoristas() {
+        return reputacaoMotoristas;
+    }
+
+    public void setReputacaoMotoristas(Map<String, Map<String, Object>> reputacaoMotoristas) {
+        this.reputacaoMotoristas = Map.copyOf(reputacaoMotoristas);
     }
 
     public double getPrecoTotal() {

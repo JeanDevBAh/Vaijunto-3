@@ -124,7 +124,8 @@ public class ReservaService {
         List<Trecho> trechos = viagem.getTrechos();
         synchronized (this) {
             for (Trecho trecho : trechos) {
-                if (trecho.getLugaresDisponiveis() <= 0) {
+                if (passageiro.getLogin().equals(trecho.getMotorista())
+                        || trecho.getLugaresDisponiveis() <= 0) {
                     return null;
                 }
             }
@@ -194,6 +195,10 @@ public class ReservaService {
             Reserva reserva = new Reserva(hold.txId, hold.login, hold.login, hold.trechos);
             if (registrarNoWal && wal != null) {
                 wal.adicionar(Evento.reservaCriada(reserva));
+            }
+            Usuario passageiro = new Usuario(hold.login, null, hold.login, TipoUser.PASSAGEIRO);
+            for (Trecho trecho : hold.trechos) {
+                trecho.registrarPassageiroConfirmado(passageiro);
             }
             holds.remove(txId);
             reservas.put(reserva.getId(), reserva);

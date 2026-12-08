@@ -334,6 +334,13 @@ public class ValidarEstado {
         return notas.stream().mapToInt(Integer::intValue).average().orElse(5.0);
     }
 
+    public synchronized Map<String, Object> getReputacao(String chavePublica) {
+        return Map.of(
+                "notaMedia", getMediaReputacao(chavePublica),
+                "quantidadeAvaliacoes", notasUsuarios.getOrDefault(chavePublica, Collections.emptyList()).size(),
+                "ocorrencias", getOcorrencias(chavePublica));
+    }
+
     public synchronized List<String> getOcorrencias(String chavePublica) {
         return new ArrayList<>(ocorrenciasUsuarios.getOrDefault(chavePublica, Collections.emptyList()));
     }

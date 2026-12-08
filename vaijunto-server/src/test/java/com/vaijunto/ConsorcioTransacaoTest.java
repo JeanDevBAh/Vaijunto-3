@@ -163,6 +163,133 @@ public class ConsorcioTransacaoTest {
     }
 
     @Test
+    public void passageiroConfirmadoApareceNaConsultaDoMotorista() {
+        ServidorNode empresaA = nodes.get(0);
+        ServidorNode empresaB = nodes.get(1);
+        assertTrue(cadastrarUsuario(empresaA.geral, "passageiro-visivel", "senha", TipoUser.PASSAGEIRO));
+        assertTrue(cadastrarUsuario(empresaB.geral, "motorista-visivel", "senha", TipoUser.MOTORISTA));
+        String tokenPassageiro = empresaA.geral.fazerLogin("passageiro-visivel", "senha");
+        String tokenMotorista = empresaB.geral.fazerLogin("motorista-visivel", "senha");
+        String idCarona = empresaB.geral.oferecerCarona(
+                tokenMotorista, List.of(Cidades.VALENTINE, Cidades.RHODES),
+                "2099-12-31", "10:00", 2, true, List.of(25.0));
+        assertNotNull(idCarona);
+
+        List<Itinerario> itinerarios =
+                empresaA.geral.buscarViagens(Cidades.VALENTINE, Cidades.RHODES, "2099-12-31");
+        assertFalse(itinerarios.isEmpty());
+        assertNotNull(reservarViagem(
+                empresaA.geral, "passageiro-visivel", tokenPassageiro, itinerarios.get(0)));
+
+        Map<String, List<String>> passageiros =
+                empresaB.geral.consultarPassageiros(tokenMotorista, idCarona);
+        assertNotNull(passageiros);
+        assertTrue(passageiros.values().stream().anyMatch(lista -> lista.contains("passageiro-visivel")));
+    }
+
+    @Test
+    public void buscaExibeReputacaoEOcorrenciasDoMotoristaRemoto() {
+        GegenciarGeral empresaA = nodes.get(0).geral;
+        GegenciarGeral empresaB = nodes.get(1).geral;
+        assertTrue(cadastrarUsuario(empresaA, "passageiro-reputacao", "senha", TipoUser.PASSAGEIRO));
+        assertTrue(cadastrarUsuario(empresaB, "motorista-reputacao", "senha", TipoUser.MOTORISTA));
+        String passageiro = empresaA.fazerLogin("passageiro-reputacao", "senha");
+        String motorista = empresaB.fazerLogin("motorista-reputacao", "senha");
+        String chave = CriptoUtil.chaveParaString(carteirasUsuarios.get("motorista-reputacao").getPublic());
+        assertNotNull(empresaB.oferecerCarona(motorista, List.of(Cidades.VALENTINE, Cidades.RHODES),
+                "2020-01-01", "10:00", 2, true, List.of(25.0)));
+        Itinerario inicial = empresaA.buscarViagens(Cidades.VALENTINE, Cidades.RHODES, "2020-01-01").get(0);
+        assertEquals(0, inicial.getReputacaoMotoristas().get(chave).get("quantidadeAvaliacoes"));
+        String id = reservarViagem(empresaA, "passageiro-reputacao", passageiro, inicial);
+        assertNotNull(id);
+
+        DTORequest conclusao = criarAutorizacao("passageiro-reputacao", "CONCLUIR_VIAGEM");
+        conclusao.setIdItinerario(id);
+        conclusao.setAssinatura(CriptoUtil.assinar(conclusao.getDadosParaAssinatura(),
+                carteirasUsuarios.get("passageiro-reputacao").getPrivate()));
+        empresaA.iniciarAutorizacaoUsuario(conclusao);
+        try {
+            assertTrue(empresaA.concluirViagem(passageiro, id));
+        } finally {
+            empresaA.limparAutorizacaoUsuario();
+        }
+
+        for (String acao : List.of("AVALIAR", "OCORRENCIA")) {
+            DTORequest pedido = criarAutorizacao("passageiro-reputacao", acao);
+            pedido.setIdItinerario(id);
+            pedido.setChavePublicaAlvo(chave);
+            pedido.setDescricao("Atraso na partida");
+            if ("AVALIAR".equals(acao)) pedido.setNota(3);
+            pedido.setAssinatura(CriptoUtil.assinar(pedido.getDadosParaAssinatura(),
+                    carteirasUsuarios.get("passageiro-reputacao").getPrivate()));
+            empresaA.iniciarAutorizacaoUsuario(pedido);
+            try {
+                assertTrue("AVALIAR".equals(acao)
+                        ? empresaA.registrarAvaliacao(passageiro, chave, id, 3, "Atraso na partida")
+                        : empresaA.registrarOcorrencia(passageiro, chave, id, "Atraso na partida"));
+            } finally {
+                empresaA.limparAutorizacaoUsuario();
+            }
+        }
+        Itinerario atualizado = empresaA.buscarViagens(Cidades.VALENTINE, Cidades.RHODES, "2020-01-01").get(0);
+        Map<String, Object> reputacao = atualizado.getReputacaoMotoristas().get(chave);
+        assertEquals(3.0, ((Number) reputacao.get("notaMedia")).doubleValue(), 0.0);
+        assertEquals(1, reputacao.get("quantidadeAvaliacoes"));
+        assertEquals(List.of("[" + id + "] Atraso na partida"), reputacao.get("ocorrencias"));
+        assertTrue(network.JsonUtil.paraJson(atualizado).contains("Atraso na partida"));
+    }
+
+    @Test
+    public void rejeitaItinerarioComTrechoDoProprioPassageiroEmOutraEmpresa() {
+        GegenciarGeral empresaA = nodes.get(0).geral;
+        GegenciarGeral empresaB = nodes.get(1).geral;
+        assertTrue(cadastrarUsuario(empresaA, "passageiro-proprio", "senha", TipoUser.PASSAGEIRO));
+        assertTrue(cadastrarUsuario(empresaA, "outro-motorista", "senha", TipoUser.MOTORISTA));
+        String mesmaCarteira = CriptoUtil.chaveParaString(carteirasUsuarios.get("passageiro-proprio").getPublic());
+        assertTrue(empresaB.cadastrarUsuario("motorista-remoto", "senha", TipoUser.MOTORISTA, mesmaCarteira));
+        String passageiro = empresaA.fazerLogin("passageiro-proprio", "senha");
+        String motoristaA = empresaA.fazerLogin("outro-motorista", "senha");
+        String motoristaB = empresaB.fazerLogin("motorista-remoto", "senha");
+        String caronaA = empresaA.oferecerCarona(motoristaA, List.of(Cidades.VALENTINE, Cidades.RHODES),
+                "2099-12-31", "10:00", 1, true, List.of(20.0));
+        String caronaB = empresaB.oferecerCarona(motoristaB, List.of(Cidades.RHODES, Cidades.SAINT_DENIS),
+                "2099-12-31", "11:00", 1, true, List.of(30.0));
+        assertNotNull(caronaA);
+        assertNotNull(caronaB);
+        Itinerario itinerario = empresaA.buscarViagens(
+                Cidades.VALENTINE, Cidades.SAINT_DENIS, "2099-12-31").get(0);
+        Map<String, Object> antes = empresaA.consultarCarteiraEReputacao(passageiro);
+
+        IllegalArgumentException erro = org.junit.Assert.assertThrows(IllegalArgumentException.class,
+                () -> reservarViagem(empresaA, "passageiro-proprio", passageiro, itinerario));
+        assertTrue(erro.getMessage().contains("carona oferecida por você"));
+        Map<String, Object> depois = empresaA.consultarCarteiraEReputacao(passageiro);
+        assertEquals(antes.get("saldoDisponivel"), depois.get("saldoDisponivel"));
+        assertEquals(antes.get("saldoBloqueado"), depois.get("saldoBloqueado"));
+        assertEquals(1, empresaA.getTrechoPorReferencia(caronaA, Cidades.VALENTINE, Cidades.RHODES)
+                .getLugaresDisponiveis());
+        assertEquals(1, empresaB.getTrechoPorReferencia(caronaB, Cidades.RHODES, Cidades.SAINT_DENIS)
+                .getLugaresDisponiveis());
+    }
+
+    @Test
+    public void permiteReservaDeMotoristaComMesmoLoginEmOutraEmpresaMasCarteiraDiferente() {
+        GegenciarGeral empresaA = nodes.get(0).geral;
+        GegenciarGeral empresaB = nodes.get(1).geral;
+        assertTrue(cadastrarUsuario(empresaA, "login-repetido", "senha", TipoUser.PASSAGEIRO));
+        KeyPair outraCarteira = CriptoUtil.gerarParDeChaves();
+        assertTrue(empresaB.cadastrarUsuario("login-repetido", "senha", TipoUser.MOTORISTA,
+                CriptoUtil.chaveParaString(outraCarteira.getPublic())));
+        String passageiro = empresaA.fazerLogin("login-repetido", "senha");
+        String motorista = empresaB.fazerLogin("login-repetido", "senha");
+        assertNotNull(empresaB.oferecerCarona(motorista, List.of(Cidades.VALENTINE, Cidades.RHODES),
+                "2099-12-31", "10:00", 1, true, List.of(25.0)));
+        Itinerario itinerario = empresaA.buscarViagens(
+                Cidades.VALENTINE, Cidades.RHODES, "2099-12-31").get(0);
+        assertNotNull(reservarViagem(empresaA, "login-repetido", passageiro, itinerario));
+    }
+
+    @Test
     public void repasseEConciliacaoConvergemEntreEmpresas() {
         GegenciarGeral empresaA = nodes.get(0).geral;
         GegenciarGeral empresaB = nodes.get(1).geral;

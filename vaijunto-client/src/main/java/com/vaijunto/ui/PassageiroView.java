@@ -15,6 +15,8 @@ import javafx.scene.control.ListCell;
 import javafx.scene.control.ListView;
 import javafx.scene.control.TextField;
 import javafx.scene.control.ScrollPane;
+import javafx.scene.control.Tab;
+import javafx.scene.control.TabPane;
 import javafx.scene.layout.GridPane;
 import javafx.scene.layout.HBox;
 import javafx.scene.layout.Region;
@@ -133,16 +135,25 @@ public class PassageiroView extends VBox {
         Button btnSair = new Button("Sair");
         btnSair.setOnAction(e -> sair());
 
-        VBox conteudo = new VBox(12,
-                titulo, busca, btnBuscar, resultados, btnReservar,
+        VBox conteudoViagens = new VBox(12,
+                busca, btnBuscar, resultados, btnReservar,
                 new Label("Motoristas do itinerário (inclui o servidor responsável):"),
-                motoristasItinerario, reserva, btnMinhasReservas, reservas,
-                painelLedger, btnVirarMotorista, btnSair, labelStatus);
-        ScrollPane rolagem = new ScrollPane(conteudo);
-        rolagem.setFitToWidth(true);
-        rolagem.setPannable(true);
-        VBox.setVgrow(rolagem, javafx.scene.layout.Priority.ALWAYS);
-        getChildren().add(rolagem);
+                motoristasItinerario, reserva, btnMinhasReservas, reservas);
+        ScrollPane rolagemViagens = new ScrollPane(conteudoViagens);
+        rolagemViagens.setFitToWidth(true);
+        rolagemViagens.setPannable(true);
+
+        ScrollPane rolagemLedger = new ScrollPane(painelLedger);
+        rolagemLedger.setFitToWidth(true);
+        rolagemLedger.setPannable(true);
+
+        Tab viagensTab = new Tab("Buscar e reservar", rolagemViagens);
+        Tab ledgerTab = new Tab("Carteira e ledger", rolagemLedger);
+        viagensTab.setClosable(false);
+        ledgerTab.setClosable(false);
+        TabPane abas = new TabPane(viagensTab, ledgerTab);
+        VBox.setVgrow(abas, javafx.scene.layout.Priority.ALWAYS);
+        getChildren().addAll(titulo, abas, new HBox(8, btnVirarMotorista, btnSair), labelStatus);
         consultarReservas();
     }
 
@@ -371,6 +382,7 @@ public class PassageiroView extends VBox {
             texto.append('\n');
 
             texto.append("Trechos:\n");
+            Object reputacoes = itinerario.get("reputacaoMotoristas");
             for (int i = 0; i < lista.size(); i++) {
                 if (lista.get(i) instanceof Map<?, ?> trecho) {
                     texto.append("• ").append(nomeCidade(trecho.get("cidadeOrigem")))
@@ -380,6 +392,9 @@ public class PassageiroView extends VBox {
                             .append(" | Servidor: ").append(texto(trecho.get("empresaId")))
                             .append(" | Data/hora: ").append(texto(trecho.get("data")))
                             .append(' ').append(texto(trecho.get("hora"))).append('\n');
+                    Object reputacao = reputacoes instanceof Map<?, ?> mapa
+                            ? mapa.get(trecho.get("chavePublicaMotorista")) : null;
+                    texto.append("  ").append(FormatacaoLedger.reputacao(reputacao)).append('\n');
                 }
             }
         } else {
