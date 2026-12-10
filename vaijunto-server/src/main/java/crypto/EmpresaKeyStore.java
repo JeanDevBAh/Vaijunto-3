@@ -12,7 +12,7 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
 
-/** Loads a node's private consensus key and its explicitly provisioned public-key roster. */
+
 public final class EmpresaKeyStore {
     private EmpresaKeyStore() {}
 
